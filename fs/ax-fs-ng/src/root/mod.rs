@@ -535,8 +535,7 @@ fn init_root_with_policy(
         policy.defer,
     )
     .unwrap_or_else(|error| panic!("invalid root request: {error:?}"));
-    crate::finish_filesystem_init(memory.into_filesystem(), "rootfs");
-    publish_root_stage(RootStage::Memory);
+    init_memory_root(memory.into_filesystem());
     if use_memory {
         return RootKind::Memory;
     }
@@ -805,6 +804,12 @@ fn default_root_source(identity: &RootBlockIdentity, partition_index: Option<usi
             format!("/dev/{}{separator}{}", identity.name, index + 1)
         },
     )
+}
+
+/// Mounts a caller-provided memory filesystem as the boot root.
+pub fn init_memory_root(filesystem: axfs_ng_vfs::Filesystem) {
+    crate::finish_filesystem_init(filesystem, "rootfs");
+    publish_root_stage(RootStage::Memory);
 }
 
 /// Registers devices and chooses the boot root according to the OS policy.

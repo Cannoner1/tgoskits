@@ -49,6 +49,7 @@ members = [
     "platforms/ax-plat",
     "platforms/ax-plat-macros",
     "platforms/axplat-dyn",
+    "platforms/axplat-esp32p4",
     "platforms/someboot",
     "platforms/somehal",
     "platforms/somehal-macros",

@@ -45,6 +45,8 @@ vmap-task-stack = ["ipi", "paging"]
 tls = ["ax-hal/tls"]
 
 display = ["paging", "dep:ax-gpu", "ax-driver/gpu"]
+# Memory root without the block runtime or page-table management.
+ramfs = ["dep:ax-fs-ng", "axfs-backends/memory"]
 fs = [
   "paging",
   "dep:ax-fs-ng",

@@ -1,4 +1,12 @@
-#[cfg(feature = "arceos")]
+#![cfg_attr(target_arch = "riscv32", no_std)]
+#![cfg_attr(target_arch = "riscv32", no_main)]
+
+#[cfg(target_arch = "riscv32")]
+extern crate ax_std as std;
+#[cfg(target_arch = "riscv32")]
+use std::{print, println};
+
+#[cfg(all(feature = "arceos", not(target_arch = "riscv32")))]
 use ax_std as _;
 
 mod cmd;
@@ -13,8 +21,14 @@ const SPACE: u8 = b' ';
 
 const MAX_CMD_LEN: usize = 256;
 
+#[cfg(not(target_arch = "riscv32"))]
 fn path_to_str(path: &impl AsRef<std::ffi::OsStr>) -> &str {
     path.as_ref().to_str().unwrap()
+}
+
+#[cfg(target_arch = "riscv32")]
+fn path_to_str(path: &str) -> &str {
+    path
 }
 
 fn print_prompt() {
@@ -25,44 +39,99 @@ fn print_prompt() {
     std::io::stdout().flush().unwrap();
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn main() {
     let mut stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+    run_shell(|| {
+        let mut byte = [0];
+        while stdin.read(&mut byte).ok() != Some(1) {}
+        Some(KeyboardEvent::Byte(byte[0]))
+    });
+}
 
+#[cfg(target_arch = "riscv32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn main() {
+    use std::os::arceos::modules::ax_runtime::{console, serial::RxItem};
+
+    let input = match console::take_input() {
+        Ok(input) => input,
+        Err(error) => {
+            println!("UART0 input unavailable: {error:?}");
+            return;
+        }
+    };
+    run_shell(|| {
+        let mut item = [RxItem::default()];
+        if let Err(error) = input.read(&mut item) {
+            println!("UART0 input failed: {error:?}");
+            return None;
+        }
+        Some(match item[0] {
+            RxItem::Byte { byte, .. } => KeyboardEvent::Byte(byte),
+            RxItem::Overrun => KeyboardEvent::Overrun,
+        })
+    });
+}
+
+enum KeyboardEvent {
+    Byte(u8),
+    #[cfg(target_arch = "riscv32")]
+    Overrun,
+}
+
+fn run_shell(mut read_event: impl FnMut() -> Option<KeyboardEvent>) {
+    let mut stdout = std::io::stdout();
     let mut buf = [0; MAX_CMD_LEN];
     let mut cursor = 0;
-    cmd::run_cmd("help".as_bytes());
+    let mut discarded = false;
+    let mut previous_cr = false;
+    cmd::run_cmd(b"help");
     print_prompt();
 
-    loop {
-        if stdin.read(&mut buf[cursor..cursor + 1]).ok() != Some(1) {
+    while let Some(event) = read_event() {
+        #[cfg(not(target_arch = "riscv32"))]
+        let KeyboardEvent::Byte(mut byte) = event;
+        #[cfg(target_arch = "riscv32")]
+        let mut byte = match event {
+            KeyboardEvent::Byte(byte) => byte,
+            KeyboardEvent::Overrun => {
+                discarded = true;
+                continue;
+            }
+        };
+        if byte == LF && previous_cr {
+            previous_cr = false;
             continue;
         }
-        if buf[cursor] == b'\x1b' {
-            buf[cursor] = b'^';
+        previous_cr = byte == CR;
+        if byte == 0x1b {
+            byte = b'^';
         }
-        match buf[cursor] {
+        match byte {
             CR | LF => {
                 println!();
-                if cursor > 0 {
+                if discarded {
+                    println!("Input lost or line too long. Try again.");
+                } else if cursor > 0 {
                     cmd::run_cmd(&buf[..cursor]);
-                    cursor = 0;
                 }
+                cursor = 0;
+                discarded = false;
                 print_prompt();
             }
-            BS | DL => {
-                if cursor > 0 {
-                    stdout.write_all(&[BS, SPACE, BS]).unwrap();
-                    cursor -= 1;
-                }
+            _ if discarded => {}
+            BS | DL if cursor > 0 => {
+                stdout.write_all(&[BS, SPACE, BS]).unwrap();
+                cursor -= 1;
             }
-            0..=31 => {}
-            c => {
-                if cursor < MAX_CMD_LEN - 1 {
-                    stdout.write_all(&[c]).unwrap();
-                    cursor += 1;
-                }
+            0..=31 | DL => {}
+            byte if cursor < buf.len() => {
+                buf[cursor] = byte;
+                stdout.write_all(&[byte]).unwrap();
+                cursor += 1;
             }
+            _ => discarded = true,
         }
     }
 }

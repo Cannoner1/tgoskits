@@ -2,7 +2,7 @@ use ax_config::{CommonDefaults, CommonPreset, LogLevel, RuntimeOptions, boards};
 
 use super::ArceosPreset;
 
-pub(super) static ESP32P4: ArceosPreset = ArceosPreset {
+pub(super) const ESP32P4: ArceosPreset = ArceosPreset {
     name: "esp32p4",
     common: CommonPreset::new(
         &boards::ESP32P4,
@@ -25,5 +25,17 @@ pub(super) static ESP32P4: ArceosPreset = ArceosPreset {
     package: "arceos-esp32p4-hello",
     to_bin: false,
     freestanding: true,
+    no_default_features: false,
     app_c: None,
+};
+
+pub(super) static ESP32P4_SHELL: ArceosPreset = ArceosPreset {
+    name: "esp32p4-shell",
+    common: ESP32P4
+        .common
+        .with_feature_sets(&[&["esp32p4-shell"]])
+        .with_env(&[("AX_ARCH", "riscv32"), ("AX_PLATFORM", "esp32p4")]),
+    package: "arceos-shell",
+    no_default_features: true,
+    ..ESP32P4
 };

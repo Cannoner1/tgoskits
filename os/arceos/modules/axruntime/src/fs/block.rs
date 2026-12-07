@@ -4,20 +4,19 @@ use core::{
     time::Duration,
 };
 
-use ax_alloc::UsageKind;
 use ax_block::{
     BlockError, BlockResult,
     block::runtime::{BlockIrqAction, BlockIrqSource, RdifBlockDevice, RdifBlockGroup},
     os::{
         BlockIrqOutcome, BlockIrqRegistrar, BlockIrqRegistration, BlockNotification,
-        BlockRuntimeOps, BlockThread, BlockTimeProvider,
+        BlockRuntimeOps, BlockThread,
     },
 };
-use ax_fs_ng::os::{FsPage, FsPageProvider};
 use ax_lazyinit::LazyInit;
 use ax_task::runtime::RuntimeStatus;
 use axfs_ng_vfs::Mountpoint;
 
+use super::{PAGE_PROVIDER, TIME_PROVIDER};
 use crate::task::{
     sched::{CpuId, CpuSet},
     sync::{
@@ -26,37 +25,6 @@ use crate::task::{
     },
     thread::{TaskError, ThreadHandle, ThreadId},
 };
-
-struct RuntimeTimeProvider;
-
-impl BlockTimeProvider for RuntimeTimeProvider {
-    fn wall_time(&self) -> Duration {
-        ax_hal::time::wall_time()
-    }
-
-    fn monotonic_time(&self) -> Duration {
-        ax_hal::time::monotonic_time()
-    }
-}
-
-struct RuntimePageProvider;
-
-impl FsPageProvider for RuntimePageProvider {
-    fn alloc_page(&self) -> axfs_ng_vfs::VfsResult<FsPage> {
-        let addr = ax_alloc::global_allocator()
-            .alloc_pages(1, ax_fs_ng::os::memory::PAGE_SIZE, UsageKind::PageCache)
-            .map_err(|_| axfs_ng_vfs::VfsError::NoMemory)?;
-        Ok(unsafe { FsPage::from_raw(addr) })
-    }
-
-    fn dealloc_page(&self, page: FsPage) {
-        ax_alloc::global_allocator().dealloc_pages(page.addr(), 1, UsageKind::PageCache);
-    }
-
-    fn virt_to_phys(&self, vaddr: usize) -> Option<usize> {
-        Some(ax_hal::mem::virt_to_phys(ax_hal::mem::VirtAddr::from(vaddr)).as_usize())
-    }
-}
 
 struct RuntimeNotification {
     event: IrqWaitCell,
@@ -293,8 +261,6 @@ impl BlockIrqRegistrar for RuntimeBlockIrqRegistrar {
     }
 }
 
-static TIME_PROVIDER: RuntimeTimeProvider = RuntimeTimeProvider;
-static PAGE_PROVIDER: RuntimePageProvider = RuntimePageProvider;
 static TASK_OPS: RuntimeTaskOps = RuntimeTaskOps;
 static IRQ_REGISTRAR: RuntimeBlockIrqRegistrar = RuntimeBlockIrqRegistrar;
 

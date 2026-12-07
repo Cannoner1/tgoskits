@@ -7,6 +7,11 @@ use std::{
     string::String,
     vec::Vec,
 };
+#[cfg(target_arch = "riscv32")]
+use std::{
+    fs::{FileTypeExt, PermissionsExt},
+    println,
+};
 
 use crate::path_to_str;
 
@@ -18,6 +23,11 @@ macro_rules! print_err {
         println!("{}: {}: {}", $cmd, $arg, $err);
     };
 }
+
+#[cfg(target_arch = "riscv32")]
+type CmdResult<T> = std::StdResult<T>;
+#[cfg(not(target_arch = "riscv32"))]
+type CmdResult<T> = io::Result<T>;
 
 type CmdHandler = fn(&str);
 
@@ -35,7 +45,7 @@ const CMD_TABLE: &[(&str, CmdHandler)] = &[
 ];
 
 fn file_type_to_char(ty: FileType) -> char {
-    #[cfg(unix)]
+    #[cfg(any(unix, target_arch = "riscv32"))]
     {
         if ty.is_char_device() {
             'c'
@@ -56,7 +66,7 @@ fn file_type_to_char(ty: FileType) -> char {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_arch = "riscv32")))]
     {
         if ty.is_symlink() {
             'l'
@@ -87,12 +97,12 @@ const fn file_perm_to_rwx_mode(mode: u32) -> [u8; 9] {
     perm
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_arch = "riscv32"))]
 fn file_perm_to_rwx(permissions: &fs::Permissions) -> [u8; 9] {
     file_perm_to_rwx_mode(permissions.mode())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_arch = "riscv32")))]
 fn file_perm_to_rwx(permissions: &fs::Permissions) -> [u8; 9] {
     if permissions.readonly() {
         *b"r--r--r--"
@@ -104,7 +114,10 @@ fn file_perm_to_rwx(permissions: &fs::Permissions) -> [u8; 9] {
 fn do_ls(args: &str) {
     let current_dir = match std::env::current_dir() {
         Ok(current_dir) => current_dir,
-        Err(err) => return println!("Failed to access the current directory: {err}"),
+        Err(err) => {
+            println!("Failed to access the current directory: {err}");
+            return;
+        }
     };
     let args = if args.is_empty() {
         path_to_str(&current_dir)
@@ -113,7 +126,7 @@ fn do_ls(args: &str) {
     };
     let name_count = args.split_whitespace().count();
 
-    fn show_entry_info(path: &str, entry: &str) -> io::Result<()> {
+    fn show_entry_info(path: &str, entry: &str) -> CmdResult<()> {
         let metadata = fs::metadata(path)?;
         let size = metadata.len();
         let file_type = metadata.file_type();
@@ -124,7 +137,7 @@ fn do_ls(args: &str) {
         Ok(())
     }
 
-    fn list_one(name: &str, print_name: bool) -> io::Result<()> {
+    fn list_one(name: &str, print_name: bool) -> CmdResult<()> {
         let is_dir = fs::metadata(name)?.is_dir();
         if !is_dir {
             return show_entry_info(name, name);
@@ -165,7 +178,7 @@ fn do_cat(args: &str) {
         return;
     }
 
-    fn cat_one(fname: &str) -> io::Result<()> {
+    fn cat_one(fname: &str) -> CmdResult<()> {
         let mut buf = [0; 1024];
         let mut file = File::open(fname)?;
         loop {
@@ -186,7 +199,7 @@ fn do_cat(args: &str) {
 }
 
 fn do_echo(args: &str) {
-    fn echo_file(fname: &str, text_list: &[&str]) -> io::Result<()> {
+    fn echo_file(fname: &str, text_list: &[&str]) -> CmdResult<()> {
         let mut file = File::create(fname)?;
         for text in text_list {
             file.write_all(text.as_bytes())?;
@@ -212,7 +225,7 @@ fn do_echo(args: &str) {
             print_err!("echo", fname, e);
         }
     } else {
-        println!("{args}")
+        println!("{args}");
     }
 }
 
@@ -222,7 +235,7 @@ fn do_mkdir(args: &str) {
         return;
     }
 
-    fn mkdir_one(path: &str) -> io::Result<()> {
+    fn mkdir_one(path: &str) -> CmdResult<()> {
         fs::create_dir(path)
     }
 
@@ -245,7 +258,7 @@ fn do_rm(args: &str) {
         }
     }
 
-    fn rm_one(path: &str, rm_dir: bool) -> io::Result<()> {
+    fn rm_one(path: &str, rm_dir: bool) -> CmdResult<()> {
         if rm_dir && fs::metadata(path)?.is_dir() {
             fs::remove_dir(path)
         } else {
@@ -278,8 +291,12 @@ fn do_cd(mut args: &str) {
 
 fn do_pwd(_args: &str) {
     match std::env::current_dir() {
-        Ok(pwd) => println!("{}", path_to_str(&pwd)),
-        Err(err) => println!("Failed to access the current directory: {err}"),
+        Ok(pwd) => {
+            println!("{}", path_to_str(&pwd));
+        }
+        Err(err) => {
+            println!("Failed to access the current directory: {err}");
+        }
     }
 }
 

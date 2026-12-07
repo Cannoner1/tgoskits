@@ -15,5 +15,10 @@ default = ["arceos"]
 # capability in the application manifest instead of relying on axbuild fixes.
 arceos = ["dep:ax-std", "ax-std/arceos", "ax-std/fatfs", "ax-std/nvme"]
 
-[dependencies]
+esp32p4-shell = ["dep:ax-std"]
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+ax-std = { workspace = true, optional = true, features = ["esp32p4", "ramfs"] }

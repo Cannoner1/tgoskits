@@ -19,6 +19,7 @@ pub(crate) struct ArceosPreset {
     pub package: &'static str,
     pub to_bin: bool,
     pub freestanding: bool,
+    pub no_default_features: bool,
     pub app_c: Option<&'static str>,
 }
 
@@ -29,6 +30,7 @@ impl ArceosPreset {
             package: Some(self.package.to_owned()),
             to_bin: self.to_bin,
             freestanding: self.freestanding,
+            no_default_features: self.no_default_features,
             app_c: self.app_c.map(Into::into),
             ..Default::default()
         }
@@ -37,6 +39,7 @@ impl ArceosPreset {
 
 pub(crate) static PRESETS: &[&ArceosPreset] = &[
     &esp32p4::ESP32P4,
+    &esp32p4::ESP32P4_SHELL,
     &orangepi_5_plus::ORANGEPI_5_PLUS,
     &qemu_aarch64::QEMU_AARCH64,
     &qemu_loongarch64::QEMU_LOONGARCH64,

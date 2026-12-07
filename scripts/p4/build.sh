@@ -4,13 +4,18 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")/../.."
 
 target_dir=$(realpath -m "${CARGO_TARGET_DIR:-target}")
-elf="$target_dir/riscv32imac-unknown-none-elf/release/arceos-esp32p4-hello"
-image="$target_dir/p4/arceos-esp32p4.bin"
+case "${1:-shell}" in
+    hello) preset=esp32p4; package=arceos-esp32p4-hello; image_name=arceos-esp32p4 ;;
+    shell) preset=esp32p4-shell; package=arceos-shell; image_name=arceos-esp32p4-shell ;;
+    *) echo "Usage: $0 [hello|shell]" >&2; exit 2 ;;
+esac
+elf="$target_dir/riscv32imac-unknown-none-elf/release/$package"
+image="$target_dir/p4/$image_name.bin"
 host=$(rustc -vV | sed -n 's/^host: //p')
 objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
 
 mkdir -p "$(dirname "$image")"
-AXBUILD_NO_SNAPSHOT=1 CARGO_TARGET_DIR="$target_dir" cargo xtask arceos build --preset esp32p4
+AXBUILD_NO_SNAPSHOT=1 CARGO_TARGET_DIR="$target_dir" cargo xtask arceos build --preset "$preset"
 
 "$objcopy" -O binary "$elf" "$image"
 if [[ $(od -An -tx1 -N8 "$image" | tr -d ' \n') != 1d04dbae1d04dbae ]] ||

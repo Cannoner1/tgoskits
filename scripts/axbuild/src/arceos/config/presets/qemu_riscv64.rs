@@ -15,5 +15,6 @@ pub(super) static QEMU_RISCV64: ArceosPreset = ArceosPreset {
     package: "arceos-helloworld",
     to_bin: false,
     freestanding: false,
+    no_default_features: false,
     app_c: None,
 };

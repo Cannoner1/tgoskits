@@ -1,3 +1,9 @@
+#[cfg(any(feature = "fs", feature = "ramfs"))]
+mod memory;
+
+#[cfg(any(feature = "fs", feature = "ramfs"))]
+use memory::{PAGE_PROVIDER, TIME_PROVIDER};
+
 cfg_if::cfg_if! {
     if #[cfg(feature = "fs")] {
         mod block;
@@ -11,7 +17,13 @@ cfg_if::cfg_if! {
             block::online_smp();
         }
     } else {
-        pub(crate) fn init(_bootargs: Option<&str>) {}
+        pub(crate) fn init(_bootargs: Option<&str>) {
+            #[cfg(feature = "ramfs")]
+            {
+                ax_fs_ng::os::install_memory(&TIME_PROVIDER, &PAGE_PROVIDER);
+                ax_fs_ng::root::init_memory_root(axfs_backends::memory::ramfs());
+            }
+        }
 
         #[cfg(all(feature = "smp", feature = "ipi"))]
         pub(crate) fn online_smp() {}

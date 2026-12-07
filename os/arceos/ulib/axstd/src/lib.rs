@@ -64,7 +64,7 @@ pub mod sync;
 pub mod thread;
 pub mod time;
 
-#[cfg(feature = "fs")]
+#[cfg(any(feature = "fs", feature = "ramfs"))]
 pub mod fs;
 #[cfg(feature = "net")]
 pub mod net;

@@ -18,6 +18,9 @@ pub struct ArceosConfig {
     pub package: Option<String>,
     pub to_bin: bool,
     pub freestanding: bool,
+    /// Build the selected package without its default Cargo features.
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub no_default_features: bool,
     #[serde(rename = "app-c", skip_serializing_if = "Option::is_none")]
     pub app_c: Option<PathBuf>,
     #[serde(flatten, skip_serializing)]

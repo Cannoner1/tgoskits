@@ -77,6 +77,7 @@ task-ext = []
 tracepoint-hooks = []
 
 # File system
+ramfs = ["alloc", "ax-api/fs", "ax-runtime/ramfs"]
 fs = [
     "ax-api/fs",
     "ax-posix-api/fs",

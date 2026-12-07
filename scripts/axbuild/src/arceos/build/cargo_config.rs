@@ -47,6 +47,8 @@ fn resolve_cargo_config_with_defaults(
             request.source
         );
     }
+    let no_default_features = config.no_default_features;
+    let include_default_features = include_default_features && !no_default_features;
     let to_bin = config.to_bin;
     let build_info = config.common;
     let mut cargo = if config.freestanding {
@@ -73,6 +75,9 @@ fn resolve_cargo_config_with_defaults(
             &mut files,
         )?
     };
+    if no_default_features {
+        cargo.args.push("--no-default-features".into());
+    }
     cargo.to_bin |= to_bin;
     Ok((cargo, files))
 }
