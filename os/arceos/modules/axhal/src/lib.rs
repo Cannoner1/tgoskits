@@ -152,6 +152,9 @@ fn init_cpu_traps() {
             // with IRQs masked and the runtime CPU anchor already installed.
             unsafe { ax_cpu::boot::El1::init_trap() };
         }
+        target_arch = "riscv32" => {
+            // The ESP32-P4 ROM entry already installed the CLIC vector.
+        }
         _ => {
             ax_cpu::boot::init_trap();
         }

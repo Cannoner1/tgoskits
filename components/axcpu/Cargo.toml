@@ -33,7 +33,10 @@ trait-ffi = { workspace = true }
 log = "0.4"
 ax-memory-addr = { workspace = true }
 bitflags.workspace = true
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
 page-table-generic.workspace = true
+
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 tock-registers = { version = "0.10", optional = true }
 ax-lazyinit = { workspace = true }
@@ -46,7 +49,7 @@ x86_64 = { version = "0.15", default-features = false, features = [
 aarch64-cpu = "11.0"
 tock-registers = "0.10"
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
+[target.'cfg(any(target_arch = "riscv64", target_arch = "riscv32"))'.dependencies]
 riscv.workspace = true
 
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
@@ -64,3 +67,18 @@ targets = [
     "riscv64gc-unknown-none-elf",
     "loongarch64-unknown-none-softfloat",
 ]
+
+[[package.metadata.clippy.configurations]]
+name = "riscv32"
+target = "riscv32imac-unknown-none-elf"
+features = []
+
+[[package.metadata.clippy.configurations]]
+name = "riscv32-context"
+target = "riscv32imac-unknown-none-elf"
+features = ["context"]
+
+[[package.metadata.clippy.configurations]]
+name = "riscv32-tls"
+target = "riscv32imac-unknown-none-elf"
+features = ["tls"]

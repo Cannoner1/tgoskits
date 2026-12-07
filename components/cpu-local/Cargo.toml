@@ -36,3 +36,13 @@ targets = [
     "riscv64gc-unknown-none-elf",
     "loongarch64-unknown-none-softfloat",
 ]
+
+[[package.metadata.clippy.configurations]]
+name = "riscv32"
+target = "riscv32imac-unknown-none-elf"
+features = []
+
+[[package.metadata.clippy.configurations]]
+name = "riscv32-tls"
+target = "riscv32imac-unknown-none-elf"
+features = ["tls"]

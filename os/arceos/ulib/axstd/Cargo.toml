@@ -24,6 +24,12 @@ default = ["alloc", "tls", "fd"]
 # Baseline required by every ArceOS Rust application. Applications enable this
 # through their own `arceos` feature instead of axbuild completing it at runtime.
 arceos = ["paging", "std-compat", "smp"]
+# Minimal freestanding kernel configuration for MMU-less, single-core targets
+# (riscv32 M-mode). Keeps allocation with the TLSF backend but excludes paging,
+# SMP, TLS and fd; use it with `default-features = false` so no default capability
+# is re-enabled.
+arceos-bare = ["alloc", "ax-alloc/tlsf"]
+esp32p4 = ["arceos-bare", "ax-runtime/esp32p4"]
 efi = ["ax-runtime/efi"]
 efi-handoff = ["ax-runtime/efi-handoff"]
 

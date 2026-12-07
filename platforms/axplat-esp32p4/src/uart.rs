@@ -1,0 +1,79 @@
+//! ROM-configured UART0 and its receive interrupt on HP CPU0.
+
+use core::hint::spin_loop;
+
+use ax_plat::console::ConsoleIrqEvent;
+
+use crate::{read_reg, write_reg};
+
+const UART0: usize = 0x500c_a000;
+const STATUS: usize = UART0 + 0x1c;
+const INT_STATUS: usize = UART0 + 0x08;
+const INT_ENABLE: usize = UART0 + 0x0c;
+const INT_CLEAR: usize = UART0 + 0x10;
+const CONF1: usize = UART0 + 0x24;
+const TIMEOUT_CONF: usize = UART0 + 0x64;
+const REG_UPDATE: usize = UART0 + 0x98;
+
+const RX_FULL: u32 = 1 << 0;
+const RX_ERROR: u32 = (1 << 2) | (1 << 3);
+const RX_OVERRUN: u32 = 1 << 4;
+const RX_TIMEOUT: u32 = 1 << 8;
+const RX_IRQS: u32 = RX_FULL | RX_ERROR | RX_OVERRUN | RX_TIMEOUT;
+const RX_THRESHOLD_MASK: u32 = 0xff;
+const RX_TIMEOUT_CONFIG_MASK: u32 = (0x3ff << 2) | 1;
+
+/// Writes bytes to the polling UART0 TX console configured by the ROM.
+pub fn write_bytes(bytes: &[u8]) {
+    for &byte in bytes {
+        while (read_reg(STATUS) >> 16) & 0xff >= 128 {
+            spin_loop();
+        }
+        write_reg(UART0, byte.into());
+    }
+}
+
+/// Drains the bytes already present in the FIFO. The caller masks local IRQs.
+pub(crate) fn read_bytes(bytes: &mut [u8]) -> usize {
+    let count = bytes.len().min((read_reg(STATUS) & 0xff) as usize);
+    for byte in &mut bytes[..count] {
+        *byte = read_reg(UART0) as u8;
+    }
+    count
+}
+
+/// Configures the device sources while the local CLIC line is still masked.
+pub(crate) fn set_rx_irq_enabled(enabled: bool) {
+    let mask = read_reg(INT_ENABLE) & !RX_IRQS;
+    write_reg(INT_ENABLE, mask);
+    if !enabled {
+        return;
+    }
+
+    // The v3 UART raises RX_FULL above the threshold. The separate RX timeout
+    // makes one character (including Enter) readable without a second byte.
+    write_reg(CONF1, (read_reg(CONF1) & !RX_THRESHOLD_MASK) | 1);
+    let timeout = (read_reg(TIMEOUT_CONF) & !RX_TIMEOUT_CONFIG_MASK) | (16 << 2) | 1;
+    write_reg(TIMEOUT_CONF, timeout);
+    write_reg(REG_UPDATE, 1);
+    while read_reg(REG_UPDATE) & 1 != 0 {
+        spin_loop();
+    }
+    write_reg(INT_CLEAR, RX_ERROR | RX_OVERRUN);
+    write_reg(INT_ENABLE, mask | RX_IRQS);
+}
+
+/// Acknowledges the sampled causes. The runtime drains the FIFO immediately
+/// afterwards. A byte arriving during acknowledgement can still raise RX_TIMEOUT.
+pub(crate) fn handle_rx_irq() -> ConsoleIrqEvent {
+    let pending = read_reg(INT_STATUS) & RX_IRQS;
+    if pending == 0 {
+        return ConsoleIrqEvent::empty();
+    }
+    write_reg(INT_CLEAR, pending);
+    let mut events = ConsoleIrqEvent::empty();
+    events.set(ConsoleIrqEvent::RX_READY, pending & (RX_FULL | RX_TIMEOUT) != 0);
+    events.set(ConsoleIrqEvent::RX_ERROR, pending & RX_ERROR != 0);
+    events.set(ConsoleIrqEvent::OVERRUN, pending & RX_OVERRUN != 0);
+    events
+}

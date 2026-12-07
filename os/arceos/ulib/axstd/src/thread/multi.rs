@@ -49,6 +49,7 @@ pub struct Builder {
     name: Option<String>,
     // The size of the stack for the spawned thread in bytes
     stack_size: Option<usize>,
+    policy: Option<api::SchedulePolicy>,
 }
 
 impl Builder {
@@ -58,6 +59,7 @@ impl Builder {
         Builder {
             name: None,
             stack_size: None,
+            policy: None,
         }
     }
 
@@ -73,6 +75,23 @@ impl Builder {
         self
     }
 
+    /// Sets the policy before the new thread can run.
+    pub fn policy(mut self, policy: api::SchedulePolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Selects FIFO with a zero-based RT priority (0..=98, larger runs first).
+    ///
+    /// Maps these levels onto the kernel's 1..=99 fixed priorities.
+    pub fn rt_priority(self, priority: u8) -> StdResult<Self> {
+        Ok(
+            self.policy(api::SchedulePolicy::fifo(super::zero_based_rt_priority(
+                priority,
+            )?)),
+        )
+    }
+
     /// Spawns a new thread by taking ownership of the `Builder`, and returns an
     /// [`StdResult`] to its [`JoinHandle`].
     ///
@@ -80,6 +99,11 @@ impl Builder {
     /// is the main thread; the whole process is terminated when the main
     /// thread finishes). The join handle can be used to block on
     /// termination of the spawned thread.
+    ///
+    /// # Panics
+    ///
+    /// Without an explicit policy, this uses the default task creation API,
+    /// which panics if thread creation fails.
     pub fn spawn<F, T>(self, f: F) -> StdResult<JoinHandle<T>>
     where
         F: FnOnce() -> T,
@@ -113,7 +137,10 @@ impl Builder {
             drop(their_packet);
         };
 
-        let task = api::ax_spawn(main, name, stack_size);
+        let task = match self.policy {
+            Some(policy) => api::ax_spawn_with_policy(main, name, stack_size, policy)?,
+            None => api::ax_spawn(main, name, stack_size),
+        };
         Ok(JoinHandle {
             thread: Thread::from_id(task.id()),
             native: task,

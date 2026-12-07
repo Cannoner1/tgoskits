@@ -43,6 +43,13 @@ host-test = [
 pmu = ["ax-cpu/pmu"]
 default = []
 ipi = []
+esp32p4 = ["dep:axplat-esp32p4"]
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+axplat-esp32p4 = { version = "0.1.0", path = "../../../../platforms/axplat-esp32p4", optional = true }
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+axplat-dyn = { workspace = true, default-features = false }
 
 [dependencies]
 axbacktrace.workspace = true
@@ -58,7 +65,6 @@ ax-sync.workspace = true
 log.workspace = true
 ax-memory-addr.workspace = true
 ax-percpu.workspace = true
-axplat-dyn = { workspace = true, default-features = false }
 page-table-generic = { workspace = true, optional = true }
 rdrive.workspace = true
 thiserror.workspace = true

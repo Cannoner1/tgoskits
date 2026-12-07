@@ -24,8 +24,22 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 }
 
 fn gen_selected_platform() -> Result<()> {
-    let crate_name =
-        env::var(PLATFORM_CRATE_ENV).unwrap_or_else(|_| DEFAULT_PLATFORM_CRATE.to_string());
+    let riscv32 = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv32");
+    let esp32p4 = env::var_os("CARGO_FEATURE_ESP32P4").is_some();
+    // Host checks can enable the feature without selecting the board.
+    let selected = if riscv32 && esp32p4 {
+        "axplat_esp32p4"
+    } else {
+        DEFAULT_PLATFORM_CRATE
+    };
+    let crate_name = env::var(PLATFORM_CRATE_ENV).unwrap_or_else(|_| selected.to_owned());
+    if riscv32 && (!esp32p4 || crate_name != selected) || !riscv32 && crate_name == "axplat_esp32p4"
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ESP32-P4 requires the RV32 esp32p4 feature and matching linker script",
+        ));
+    }
     let content = selected_platform_source(&crate_name);
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     fs::write(out_dir.join(SELECTED_PLATFORM_NAME), content)

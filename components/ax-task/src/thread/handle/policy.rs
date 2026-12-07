@@ -35,8 +35,16 @@ impl ThreadCore {
         self.effective_policy.store(policy);
         self.effective_deadline_active
             .store(absolute_deadline_ns.is_some(), Ordering::Relaxed);
-        self.effective_deadline_ns
-            .store(absolute_deadline_ns.unwrap_or(0), Ordering::Relaxed);
+        if let Some(deadline) = absolute_deadline_ns {
+            // Keep the last active timestamp when leaving Deadline: an IRQ reader
+            // that already observed the old band can still use that ordering.
+            self.effective_deadline_ns
+                .store(deadline, Ordering::Release);
+        }
+        self.wait_band.store(
+            policy.wait_band(absolute_deadline_ns.is_some()),
+            Ordering::Release,
+        );
         self.effective_key_sequence.fetch_add(1, Ordering::Release);
     }
 

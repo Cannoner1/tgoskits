@@ -318,6 +318,23 @@ impl SchedulePolicy {
         }
     }
 
+    /// Fixed part of the wait-queue ordering. Active Deadline peers compare their
+    /// wrapping scheduler timestamps separately. Inactive reservations tie.
+    pub(crate) const fn wait_band(self, deadline_active: bool) -> u8 {
+        const INACTIVE_DEADLINE: u8 = DEADLINE_CLASS_RANK + 1;
+        const FIRST_RT: u8 = INACTIVE_DEADLINE + 1;
+        const FIRST_FAIR: u8 = FIRST_RT + 99;
+        match self {
+            Self::KernelStop => 0,
+            Self::Deadline(_) if deadline_active => DEADLINE_CLASS_RANK,
+            Self::Deadline(_) => INACTIVE_DEADLINE,
+            Self::Fifo { .. } | Self::RoundRobin { .. } => {
+                FIRST_RT + self.scheduling_urgency().primary() as u8
+            }
+            Self::Fair { .. } => FIRST_FAIR + self.scheduling_urgency().primary() as u8,
+        }
+    }
+
     /// Creates an urgency key suitable for PI waiter ordering.
     pub(crate) const fn scheduling_key(self, sequence: u64) -> SchedulingKey {
         let urgency = self.scheduling_urgency();

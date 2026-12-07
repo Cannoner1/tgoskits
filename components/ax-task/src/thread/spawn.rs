@@ -20,7 +20,11 @@ use crate::{
 };
 
 /// Default usable stack size for portable kernel service threads.
-pub const DEFAULT_KERNEL_THREAD_STACK_SIZE: usize = 256 * 1024;
+pub const DEFAULT_KERNEL_THREAD_STACK_SIZE: usize = if cfg!(target_arch = "riscv32") {
+    8 * 1024
+} else {
+    256 * 1024
+};
 
 /// Configuration shared by kernel and user execution contexts.
 #[derive(Debug)]

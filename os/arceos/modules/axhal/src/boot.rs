@@ -4,11 +4,11 @@
 ///
 /// The facade keeps runtime users independent from whether the arguments came
 /// from FDT, UEFI load options, ACPI-related firmware data, or another future
-/// boot protocol. The current implementation falls back to FDT
-/// `/chosen/bootargs`.
+/// boot protocol. The active platform reports its boot protocol; the FDT
+/// fallback covers static platforms that receive a device tree in `arg`.
 pub fn bootargs() -> Option<&'static str> {
     #[cfg(not(any(test, feature = "host-test")))]
-    if let Some(bootargs) = axplat_dyn::bootargs() {
+    if let Some(bootargs) = crate::platform::bootargs() {
         return Some(bootargs);
     }
 
@@ -25,7 +25,7 @@ pub struct InitramfsRange {
 
 #[cfg(not(any(test, feature = "host-test")))]
 pub fn initramfs_range() -> Option<InitramfsRange> {
-    axplat_dyn::initramfs_range().map(|range| InitramfsRange {
+    crate::platform::initramfs_range().map(|range| InitramfsRange {
         start: range.start,
         end: range.end,
         reclaimable: range.reclaimable,
@@ -41,7 +41,7 @@ pub fn initramfs_range() -> Option<InitramfsRange> {
 pub fn take_initramfs_range() -> Option<Initramfs> {
     #[cfg(not(any(test, feature = "host-test")))]
     {
-        axplat_dyn::take_initramfs_range().map(|inner| Initramfs { inner })
+        crate::platform::take_initramfs_range().map(|inner| Initramfs { inner })
     }
     #[cfg(any(test, feature = "host-test"))]
     {
@@ -52,7 +52,7 @@ pub fn take_initramfs_range() -> Option<Initramfs> {
 #[derive(Debug)]
 pub struct Initramfs {
     #[cfg(not(any(test, feature = "host-test")))]
-    inner: axplat_dyn::Initramfs,
+    inner: crate::platform::Initramfs,
     #[cfg(any(test, feature = "host-test"))]
     unavailable: core::convert::Infallible,
 }
@@ -74,7 +74,7 @@ impl Initramfs {
 #[derive(Debug)]
 pub struct InitramfsReclaim {
     #[cfg(not(any(test, feature = "host-test")))]
-    inner: axplat_dyn::InitramfsReclaim,
+    inner: crate::platform::InitramfsReclaim,
     #[cfg(any(test, feature = "host-test"))]
     unavailable: core::convert::Infallible,
 }
@@ -108,7 +108,7 @@ impl InitramfsReclaim {
 pub fn boot_entropy() -> Option<[u8; 32]> {
     #[cfg(not(any(test, feature = "host-test")))]
     {
-        axplat_dyn::boot_entropy()
+        crate::platform::boot_entropy()
     }
 
     #[cfg(any(test, feature = "host-test"))]
@@ -117,5 +117,5 @@ pub fn boot_entropy() -> Option<[u8; 32]> {
     }
 }
 
-#[cfg(not(any(test, feature = "host-test")))]
-pub use axplat_dyn::{ExecutionSnapshot, HandoffError, PhysicalRange};
+#[cfg(not(any(test, feature = "host-test", target_arch = "riscv32")))]
+pub use crate::platform::{ExecutionSnapshot, HandoffError, PhysicalRange};

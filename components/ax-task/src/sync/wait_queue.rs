@@ -38,7 +38,7 @@ pub fn sleep_until(deadline: MonotonicDeadline) {
     }
 }
 
-/// A FIFO of scheduler threads that may sleep in ordinary task context.
+/// A priority-ordered queue of scheduler threads that may sleep in ordinary task context.
 ///
 /// This object intentionally has no hard-IRQ notification API. IRQ producers
 /// should wake one fixed service thread through [`crate::sync::irq::IrqWaitCell`], then let
@@ -97,11 +97,16 @@ impl WaitQueueWakeToken {
 
     fn notify_with_intent(&self, intent: WakeIntent) -> WaitQueueWakeOutcome {
         assert_task_context_notification();
-        let claim_owner = match self.waiter.try_select() {
-            WaiterSelection::Selected(claim_owner) => claim_owner,
-            WaiterSelection::Retry => return WaitQueueWakeOutcome::Retry,
-            WaiterSelection::Stale => return WaitQueueWakeOutcome::Stale,
-        };
+        let claim_owner = &self.waiter;
+        while !claim_owner.claim.select() {
+            match claim_owner.claim.state() {
+                WaitWakeClaimState::Queued => continue,
+                WaitWakeClaimState::Selected => return WaitQueueWakeOutcome::Retry,
+                WaitWakeClaimState::Delivered
+                | WaitWakeClaimState::Cancelled
+                | WaitWakeClaimState::Inactive => return WaitQueueWakeOutcome::Stale,
+            }
+        }
         // Scheduler delivery enters `ThreadSchedulerActivity`, which pins the
         // waker CPU exactly across Linux's try_to_wake_up-style transaction.
         // This externally owned waiter contains no CPU-local state before then.
@@ -230,22 +235,28 @@ impl WaitQueue {
     where
         F: Fn() -> bool,
     {
+        self.try_wait_until_deadline(deadline, condition)
+            .unwrap_or_else(|error| {
+                panic!("timed conditional wait must satisfy scheduler invariants: {error:?}")
+            })
+    }
+
+    pub(crate) fn try_wait_until_deadline(
+        &self,
+        deadline: MonotonicDeadline,
+        condition: impl Fn() -> bool,
+    ) -> Result<bool, TaskError> {
         loop {
             if task_runtime::monotonic_now().reached(deadline) {
-                return !condition();
+                return Ok(!condition());
             }
-            let condition_met = self
-                .wait_once_if(Some(deadline), &condition)
-                .unwrap_or_else(|error| {
-                    panic!("timed conditional wait must satisfy scheduler invariants: {error:?}")
-                });
-            if condition_met {
-                return false;
+            if self.wait_once_if(Some(deadline), &condition)? {
+                return Ok(false);
             }
         }
     }
 
-    /// Selects and wakes the oldest waiter from ordinary task context.
+    /// Selects and wakes the most urgent eligible waiter (FIFO for ties) from ordinary task context.
     ///
     /// # Panics
     ///
@@ -564,6 +575,7 @@ impl Default for WaitQueue {
 #[derive(Debug)]
 struct Waiter {
     wake: Arc<WaiterWake>,
+    // An unavailable delivery can go back to Queued. Skip it for this notify call.
     last_attempted_by: u64,
 }
 
@@ -573,17 +585,6 @@ impl Waiter {
             wake: Arc::new(WaiterWake::new(thread, park_generation, wake)),
             last_attempted_by: 0,
         }
-    }
-
-    fn select(&mut self, notification_generation: u64) -> Option<Arc<WaiterWake>> {
-        if self.last_attempted_by == notification_generation {
-            return None;
-        }
-        self.last_attempted_by = notification_generation;
-        let WaiterSelection::Selected(selected_waiter) = self.wake.try_select() else {
-            return None;
-        };
-        Some(selected_waiter)
     }
 
     fn owns_claim(&self, claim_owner: &Arc<WaiterWake>) -> bool {
@@ -609,22 +610,6 @@ impl WaiterWake {
         }
     }
 
-    fn try_select(self: &Arc<Self>) -> WaiterSelection {
-        loop {
-            match self.claim.state() {
-                WaitWakeClaimState::Queued => {
-                    if self.claim.select() {
-                        return WaiterSelection::Selected(Arc::clone(self));
-                    }
-                }
-                WaitWakeClaimState::Selected => return WaiterSelection::Retry,
-                WaitWakeClaimState::Delivered
-                | WaitWakeClaimState::Cancelled
-                | WaitWakeClaimState::Inactive => return WaiterSelection::Stale,
-            }
-        }
-    }
-
     fn requeue_after_unavailable(&self) -> bool {
         self.claim.requeue_cancelled()
     }
@@ -638,19 +623,25 @@ impl WaiterWake {
     }
 }
 
-enum WaiterSelection {
-    Selected(Arc<WaiterWake>),
-    Retry,
-    Stale,
-}
-
 fn select_waiter(
     waiters: &mut VecDeque<Waiter>,
     notification_generation: u64,
 ) -> Option<Arc<WaiterWake>> {
-    waiters
-        .iter_mut()
-        .find_map(|waiter| waiter.select(notification_generation))
+    loop {
+        // The first minimum preserves queue order when urgency ties.
+        let waiter = waiters
+            .iter_mut()
+            .filter(|waiter| {
+                waiter.last_attempted_by != notification_generation
+                    && waiter.wake.claim.state() == WaitWakeClaimState::Queued
+            })
+            .min_by_key(|waiter| waiter.wake.wake.wait_order())?;
+        waiter.last_attempted_by = notification_generation;
+        // Claim the waiter under the queue lock, then deliver the wake outside it.
+        if waiter.wake.claim.select() {
+            return Some(Arc::clone(&waiter.wake));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

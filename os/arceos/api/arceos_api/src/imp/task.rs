@@ -22,6 +22,7 @@ pub fn ax_exit(exit_code: i32) -> ! {
 
 cfg_task! {
     use core::time::Duration;
+    pub use ax_runtime::task::sched::{DeadlineFlags, DeadlinePolicy, FairMode, Nice, RtPriority, SchedulePolicy};
     use {ax_runtime::task::sched::CpuId, ax_runtime::task::sched::CpuSet};
 
     /// A handle to a task.
@@ -71,12 +72,25 @@ cfg_task! {
     where
         F: FnOnce() + Send + 'static,
     {
-        let inner = ax_runtime::thread::builder(name).stack_size(stack_size).spawn(f)
+        let inner = ax_runtime::thread::builder(name)
+            .stack_size(stack_size)
+            .spawn(f)
             .unwrap_or_else(|error| panic!("failed to spawn task: {error}"));
-        AxTaskHandle {
-            id: inner.id().as_u64(),
-            inner,
-        }
+        AxTaskHandle { id: inner.id().as_u64(), inner }
+    }
+
+    pub fn ax_spawn_with_policy(
+        f: impl FnOnce() + Send + 'static,
+        name: alloc::string::String,
+        stack_size: usize,
+        policy: SchedulePolicy,
+    ) -> crate::ApiResult<AxTaskHandle> {
+        validate_app_policy(policy)?;
+        let inner = task_result(
+            ax_runtime::thread::builder(name).stack_size(stack_size).policy(policy).spawn(f),
+            "spawn task with scheduling policy",
+        )?;
+        Ok(AxTaskHandle { id: inner.id().as_u64(), inner })
     }
 
     #[track_caller]
@@ -86,24 +100,53 @@ cfg_task! {
     }
 
     pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult {
-        use {ax_runtime::task::sched::Nice, ax_runtime::task::sched::SchedulePolicy};
+        let thread = ax_runtime::task::thread::current::current_thread_handle()?;
+        thread.set_policy(with_priority(thread.base_policy(), prio)?)?;
+        Ok(())
+    }
 
-        let nice = i8::try_from(prio)
-            .ok()
-            .and_then(|value| Nice::new(value).ok())
-            .ok_or(crate::ApiError::InvalidInput)?;
-        let thread = task_result(
-            ax_runtime::task::thread::current::current_thread_handle(),
-            "read current task handle",
-        )?;
+    pub fn ax_set_current_rt_priority(priority: RtPriority) -> crate::ApiResult {
+        let thread = ax_runtime::task::thread::current::current_thread_handle()?;
         let policy = thread.base_policy();
-        let SchedulePolicy::Fair { mode, .. } = policy else {
-            return Err(crate::ApiError::OperationNotSupported);
+        match policy {
+            SchedulePolicy::Fifo { .. } | SchedulePolicy::RoundRobin { .. } => {
+                thread.set_policy(with_priority(policy, isize::from(priority.get()))?)?;
+                Ok(())
+            }
+            _ => Err(crate::ApiError::OperationNotSupported),
+        }
+    }
+
+    fn with_priority(policy: SchedulePolicy, prio: isize) -> crate::ApiResult<SchedulePolicy> {
+        let rt = || {
+            let value = u8::try_from(prio).map_err(|_| crate::ApiError::InvalidInput)?;
+            RtPriority::new(value).map_err(|_| crate::ApiError::InvalidInput)
         };
-        task_result(
-            thread.set_policy(SchedulePolicy::fair(nice, mode)),
-            "set current task priority",
-        )
+        Ok(match policy {
+            SchedulePolicy::Fair { mode, .. } => {
+                let value = i8::try_from(prio).map_err(|_| crate::ApiError::InvalidInput)?;
+                SchedulePolicy::fair(Nice::new(value).map_err(|_| crate::ApiError::InvalidInput)?, mode)
+            }
+            SchedulePolicy::Fifo { .. } => SchedulePolicy::fifo(rt()?),
+            SchedulePolicy::RoundRobin { quantum_ns, .. } =>
+                SchedulePolicy::round_robin_with_quantum(rt()?, quantum_ns)?,
+            SchedulePolicy::Deadline(_) | SchedulePolicy::KernelStop =>
+                return Err(crate::ApiError::OperationNotSupported),
+        })
+    }
+
+    fn validate_app_policy(policy: SchedulePolicy) -> crate::ApiResult {
+        if policy == SchedulePolicy::KernelStop {
+            return Err(crate::ApiError::OperationNotSupported);
+        }
+        Ok(policy.validate()?)
+    }
+
+    pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult {
+        validate_app_policy(policy)?;
+        let thread = ax_runtime::task::thread::current::current_thread_handle()?;
+        thread.set_policy(policy)?;
+        Ok(())
     }
 
     #[track_caller]
@@ -207,6 +250,17 @@ cfg_task! {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn changing_rt_priority_retains_class_and_quantum() {
+            let priority = RtPriority::new(12).unwrap();
+            let rr = SchedulePolicy::round_robin_with_quantum(priority, 345).unwrap();
+            assert_eq!(with_priority(rr, 99).unwrap(),
+                SchedulePolicy::round_robin_with_quantum(RtPriority::new(99).unwrap(), 345).unwrap());
+            assert_eq!(with_priority(SchedulePolicy::fifo(priority), 0), Err(crate::ApiError::InvalidInput));
+            assert_eq!(with_priority(rr, 100), Err(crate::ApiError::InvalidInput));
+            assert!(validate_app_policy(SchedulePolicy::KernelStop).is_err());
+        }
 
         #[test]
         fn cpu_mask_conversion_preserves_allowed_cpu() {

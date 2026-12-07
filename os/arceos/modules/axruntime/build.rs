@@ -52,7 +52,18 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let platform_script = if env::var_os("CARGO_FEATURE_ESP32P4").is_some()
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv32")
+    {
+        "axplat-esp32p4.x"
+    } else {
+        "axplat.x"
+    };
     let ld_content = fs::read_to_string(LINKER_TEMPLATE_NAME)?
+        .replace(
+            "INCLUDE \"axplat.x\"",
+            &format!("INCLUDE \"{platform_script}\""),
+        )
         .replace(
             AXTEST_COVERAGE_RUNTIME_SECTIONS_PLACEHOLDER,
             axtest_coverage_runtime_sections(),

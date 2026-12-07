@@ -88,6 +88,9 @@ pub(crate) fn initialize_primary(cpu_id: usize) -> Result<(), TaskError> {
     let config = TaskSystemConfig::new(cpu_count)
         .with_balance_interval_ns(crate::build_info::SCHEDULER_TICK_INTERVAL_NANOS)
         .with_nohz_full_mask(nohz_full);
+    // The MCU's on-chip heap cannot hold the default scheduler tables.
+    #[cfg(all(feature = "esp32p4", target_arch = "riscv32"))]
+    let config = config.with_thread_capacity(32);
     let capacities = (0..config.cpu_count())
         .map(|cpu| ax_hal::topology::cpu_capacity(cpu).ok_or(TaskError::InvalidConfiguration))
         .collect::<Result<Vec<_>, _>>()?;

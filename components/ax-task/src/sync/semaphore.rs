@@ -1,4 +1,4 @@
-//! FIFO counting semaphores with raw IRQ-safe metadata and ordinary task waits.
+//! Priority-ordered counting semaphores with raw IRQ-safe metadata and ordinary task waits.
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +7,7 @@ use super::RawSpinLock;
 use crate::{
     runtime::task_runtime,
     thread::{
-        TaskError, ThreadWakeHandle,
+        SchedulingUrgency, TaskError, ThreadWakeHandle,
         current::{self, CurrentParkStart},
     },
     time::MonotonicDeadline,
@@ -16,8 +16,9 @@ use crate::{
 /// A counting semaphore without priority inheritance or task ownership.
 ///
 /// `up` and `try_down` are IRQ-safe. Blocking acquisition is task-only and
-/// grants queued waiters in FIFO order without allowing a new caller to steal
-/// a published grant.
+/// orders waiters by their effective urgency at registration (FIFO for ties).
+/// Policy changes after registration take effect on the next acquisition.
+/// A new caller cannot steal a published grant.
 pub struct Semaphore {
     state: RawSpinLock<SemaphoreState>,
 }
@@ -28,6 +29,7 @@ struct SemaphoreState {
 }
 struct SemaphoreWaiter {
     wake: ThreadWakeHandle,
+    order: SchedulingUrgency,
     granted: AtomicBool,
     handoff_complete: AtomicBool,
 }
@@ -76,7 +78,12 @@ impl Semaphore {
         true
     }
 
-    /// Releases a permit or directly grants the oldest queued waiter.
+    /// Releases one permit from hard IRQ without allocating or blocking.
+    pub fn give_from_isr(&self) -> Result<(), SemaphoreError> {
+        self.up()
+    }
+
+    /// Releases a permit or directly grants the most urgent queued waiter.
     pub fn up(&self) -> Result<(), SemaphoreError> {
         // Like Linux wake_q flushing, keep the producer executing until the
         // post-lock wake and queue-reference release are both complete.
@@ -135,11 +142,13 @@ impl Semaphore {
         if self.try_down() {
             return Ok(());
         }
+        let wake = current::current_thread_handle()?.wake_handle();
         let mut registration = SemaphoreRegistration {
             semaphore: self,
             consumed: false,
             waiter: Arc::new(SemaphoreWaiter {
-                wake: current::current_thread_handle()?.wake_handle(),
+                order: wake.wait_order(),
+                wake,
                 granted: AtomicBool::new(false),
                 handoff_complete: AtomicBool::new(false),
             }),
@@ -203,14 +212,17 @@ impl Semaphore {
                 state.permits -= 1;
                 return true;
             }
-            if state.waiters.len() < state.waiters.capacity() {
-                state.waiters.push_back(Arc::clone(waiter));
-                return false;
-            }
-            if replacement.capacity() > state.waiters.len() {
+            if replacement.capacity() > state.waiters.capacity() {
                 replacement.append(&mut state.waiters);
                 core::mem::swap(&mut state.waiters, &mut replacement);
-                state.waiters.push_back(Arc::clone(waiter));
+            }
+            if state.waiters.len() < state.waiters.capacity() {
+                // Insert after equal keys so the IRQ grant can pop the front
+                // without scanning or moving any of the remaining waiters.
+                let index = state
+                    .waiters
+                    .partition_point(|queued| queued.order <= waiter.order);
+                state.waiters.insert(index, Arc::clone(waiter));
                 return false;
             }
             let capacity = state

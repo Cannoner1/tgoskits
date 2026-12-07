@@ -280,6 +280,17 @@ impl ThreadWakeHandle {
         }
     }
 
+    // IRQ selectors must never spin on a policy publisher interrupted mid-update.
+    pub(crate) fn wait_order(&self) -> SchedulingUrgency {
+        let band = self.core.wait_band.load(Ordering::Acquire);
+        let deadline = if band == crate::thread::DEADLINE_CLASS_RANK {
+            self.core.effective_deadline_ns.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        SchedulingUrgency::new(band, deadline)
+    }
+
     /// Directly wakes the thread without allocating, sleeping, or invoking callbacks.
     ///
     /// This IRQ-safe operation may acquire the thread scheduler lock and the
@@ -489,6 +500,7 @@ pub(crate) struct ThreadCore {
     deadline_callback_node: InboxNode,
     base_policy: AtomicPolicy,
     effective_policy: AtomicPolicy,
+    wait_band: AtomicU8,
     effective_key_sequence: AtomicUsize,
     effective_deadline_active: AtomicBool,
     effective_deadline_ns: AtomicU64,
@@ -565,6 +577,7 @@ impl ThreadCore {
             deadline_callback_node: InboxNode::new(InboxKind::TaskWork),
             base_policy: AtomicPolicy::new(policy),
             effective_policy: AtomicPolicy::new(policy),
+            wait_band: AtomicU8::new(policy.wait_band(false)),
             effective_key_sequence: AtomicUsize::new(0),
             effective_deadline_active: AtomicBool::new(false),
             effective_deadline_ns: AtomicU64::new(0),

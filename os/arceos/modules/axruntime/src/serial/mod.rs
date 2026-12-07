@@ -999,6 +999,11 @@ pub(crate) fn active_console() -> Option<&'static SerialRuntimeHandle> {
 }
 
 pub(crate) fn init(primary_cpu: usize) {
+    let devices = ax_driver::serial::take_serial_devices();
+    if devices.is_empty() {
+        // A polling HAL console cannot adopt a runtime UART or use its log mailbox.
+        return;
+    }
     let log_mailbox = LOG_MAILBOX
         .call_once(|| Arc::new(LogMailbox::new(ax_hal::cpu_num().max(1))))
         .clone();
@@ -1006,7 +1011,7 @@ pub(crate) fn init(primary_cpu: usize) {
     // before serial discovery, so task-context doorbells are safe on this CPU.
     log_mailbox.mark_wake_ready(primary_cpu);
     let mut handles = Vec::new();
-    for serial in ax_driver::serial::take_serial_devices() {
+    for serial in devices {
         match build_runtime(handles.len(), primary_cpu, serial, log_mailbox.clone()) {
             Ok(handle) => handles.push(handle),
             Err(err) => warn!("failed to initialize serial runtime: {err:?}"),

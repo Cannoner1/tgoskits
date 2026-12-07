@@ -9,14 +9,20 @@ pub(crate) mod bridge;
 mod context;
 mod migration;
 pub use migration::MigrationGuard;
+mod event_group;
 mod local_lock;
 #[cfg(feature = "lockdep")]
 pub(crate) mod lockdep;
 pub(crate) mod mutex;
+mod notification;
+mod queue;
 mod rt_rwlock;
 mod rt_spin;
 mod rwsem;
 mod semaphore;
+pub use event_group::{EventGroup, EventMatch};
+pub use notification::TaskNotification;
+pub use queue::Queue;
 #[cfg(feature = "fault-injection")]
 pub use semaphore::fail_next_semaphore_timer_registration;
 pub use semaphore::{Semaphore, SemaphoreError};

@@ -11,6 +11,7 @@ version = "0.13.5"
 default = []
 
 ext-ld = []
+esp32p4 = ["ax-hal/esp32p4"]
 std-compat = []
 host-test = [
   "ax-gpu?/host-test",

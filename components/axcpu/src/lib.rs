@@ -6,6 +6,7 @@
 #[macro_use]
 extern crate log;
 
+#[cfg(not(target_arch = "riscv32"))]
 #[macro_use]
 extern crate ax_memory_addr;
 
@@ -23,6 +24,9 @@ pub(crate) use task_local::TaskLocalState;
 
 pub mod capability;
 
+// Sv32 page-table metadata and address translation arrive with the ArceOS
+// static-platform slice; the M-mode context backend does not need them yet.
+#[cfg(not(target_arch = "riscv32"))]
 pub mod paging;
 
 #[cfg(feature = "exception-table")]
@@ -47,6 +51,7 @@ pub mod timer;
 
 #[cfg(all(target_arch = "aarch64", feature = "pmu"))]
 pub mod pmu;
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) use arch::current::asm;
 #[cfg(feature = "uspace")]
 pub(crate) use arch::current::uspace;

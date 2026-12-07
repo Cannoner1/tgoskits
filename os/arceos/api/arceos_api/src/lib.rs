@@ -92,6 +92,12 @@ pub mod stdio {
 pub mod task {
     define_api_type! {
         pub type AxTaskHandle;
+        pub type SchedulePolicy;
+        pub type FairMode;
+        pub type Nice;
+        pub type RtPriority;
+        pub type DeadlinePolicy;
+        pub type DeadlineFlags;
         pub type AxWaitQueueHandle;
         pub type AxCpuMask;
         pub type MutexBackend;
@@ -121,12 +127,24 @@ pub mod task {
             name: alloc::string::String,
             stack_size: usize
         ) -> AxTaskHandle;
+        /// Spawns a task with its scheduling policy installed before first dispatch.
+        pub fn ax_spawn_with_policy(
+            f: impl FnOnce() + Send + 'static,
+            name: alloc::string::String,
+            stack_size: usize,
+            policy: SchedulePolicy
+        ) -> crate::ApiResult<AxTaskHandle>;
+        /// Changes the current task's scheduling class, including Deadline parameters.
+        pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult;
         /// Waits for the given task to exit, and returns its exit code (the
         /// argument of [`ax_exit`]).
         #[track_caller]
         pub fn ax_wait_for_exit(task: AxTaskHandle) -> i32;
-        /// Sets the priority of the current task.
+        /// Sets Fair nice or FIFO/RR priority while retaining the RR quantum.
+        /// Use `ax_set_current_policy` for Deadline reservations.
         pub fn ax_set_current_priority(prio: isize) -> crate::ApiResult;
+        /// Changes the fixed priority of a current FIFO/RR task.
+        pub fn ax_set_current_rt_priority(priority: RtPriority) -> crate::ApiResult;
         /// Sets the cpu affinity of the current task.
         #[track_caller]
         pub fn ax_set_current_affinity(cpumask: AxCpuMask) -> crate::ApiResult;

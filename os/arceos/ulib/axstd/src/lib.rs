@@ -15,6 +15,7 @@
 //!     - `alloc`: Enable dynamic memory allocation.
 //!     - `paging`: Enable page table manipulation.
 //!     - `tls`: Enable thread-local storage.
+//!     - `arceos-bare`: Minimal freestanding baseline without paging, SMP, TLS or fd.
 //! - Task management
 //!     - Multi-threading and timer-driven scheduling are always available.
 //! - Upperlayer stacks
@@ -31,6 +32,14 @@
 
 #![cfg_attr(all(not(test), not(doc)), no_std)]
 #![cfg_attr(doc, feature(doc_cfg))]
+
+#[cfg(all(
+    feature = "arceos-bare",
+    any(feature = "paging", feature = "smp", feature = "tls", feature = "fd")
+))]
+compile_error!(
+    "arceos-bare requires ax-std with default-features = false and excludes paging/SMP/TLS/fd"
+);
 
 extern crate alloc;
 extern crate ax_driver as _;
