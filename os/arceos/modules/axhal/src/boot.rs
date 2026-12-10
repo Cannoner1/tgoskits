@@ -117,5 +117,15 @@ pub fn boot_entropy() -> Option<[u8; 32]> {
     }
 }
 
+<<<<<<< HEAD
 #[cfg(not(any(test, feature = "host-test", target_arch = "riscv32")))]
 pub use crate::platform::{ExecutionSnapshot, HandoffError, PhysicalRange};
+=======
+#[cfg(not(any(test, feature = "host-test")))]
+pub use axplat_dyn::boot_resources;
+/// Reports host archive pages transferred to the general allocator.
+#[cfg(not(any(test, feature = "host-test")))]
+pub use axplat_dyn::reclaimed_initramfs;
+#[cfg(not(any(test, feature = "host-test")))]
+pub use axplat_dyn::{ExecutionSnapshot, HandoffError, PhysicalRange};
+>>>>>>> 874a771abaa39e5113dff177101a8c36d8963c64
