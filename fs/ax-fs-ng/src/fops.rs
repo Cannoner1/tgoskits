@@ -210,19 +210,19 @@ impl File {
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> VfsResult<usize> {
-        self.inner.read(buf).map_err(io_error_to_vfs_error)
+        self.inner.read_slice(buf)
     }
 
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> VfsResult<usize> {
-        self.inner.read_at(buf, offset)
+        self.inner.read_slice_at(buf, offset)
     }
 
     pub fn write(&mut self, buf: &[u8]) -> VfsResult<usize> {
-        self.inner.write(buf).map_err(io_error_to_vfs_error)
+        self.inner.write_slice(buf)
     }
 
     pub fn write_at(&self, offset: u64, buf: &[u8]) -> VfsResult<usize> {
-        self.inner.write_at(buf, offset)
+        self.inner.write_slice_at(buf, offset)
     }
 
     pub fn flush(&self) -> VfsResult {

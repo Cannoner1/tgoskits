@@ -3,10 +3,13 @@ name = "axplat-esp32p4"
 version = "0.1.0"
 edition.workspace = true
 authors.workspace = true
-description = "ESP32-P4 HP CPU0 platform for ArceOS"
+description = "ESP32-P4 HP core platform for ArceOS"
 license.workspace = true
 repository.workspace = true
 publish = false
+
+[features]
+smp = ["ax-plat/smp"]
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
 ax-cpu = { workspace = true }
@@ -14,7 +17,14 @@ ax-plat = { workspace = true }
 ax-percpu = { workspace = true }
 cpu-local = { workspace = true }
 ax-lazyinit = { workspace = true }
+mmio-api = { workspace = true }
+rdrive = { workspace = true }
 
 [[package.metadata.clippy.configurations]]
 name = "esp32p4"
 target = "riscv32imac-unknown-none-elf"
+
+[[package.metadata.clippy.configurations]]
+name = "esp32p4-smp"
+target = "riscv32imac-unknown-none-elf"
+features = ["smp"]

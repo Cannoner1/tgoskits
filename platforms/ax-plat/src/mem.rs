@@ -301,12 +301,12 @@ pub trait MemIf {
 
     /// Translates a virtual address to a physical address.
     ///
-    /// It is a reverse operation of [`phys_to_virt`]. It requires that the
-    /// `vaddr` must be available through the [`phys_to_virt`] translation.
+    /// Accepts addresses returned by [`phys_to_virt`] and, when supported,
+    /// hardware aliases returned by [`dma_coherent_alias`].
     /// It **cannot** be used to translate arbitrary virtual addresses.
     fn virt_to_phys(vaddr: VirtAddr) -> PhysAddr;
 
-    /// Returns the immutable page-table-backed virtual-address layout.
+    /// Returns the immutable virtual-address layout, including on platforms without paging.
     fn virtual_address_space() -> Result<VirtualAddressSpaceLayout, VirtualAddressSpaceError>;
 
     /// Returns whether a newly-created user address space must copy kernel mappings.
@@ -314,6 +314,10 @@ pub trait MemIf {
 
     /// Maintains a CPU data-cache range for non-coherent DMA ownership changes.
     fn dcache_range(op: DCacheOp, addr: VirtAddr, size: usize);
+
+    /// Returns a hardware uncached alias for a complete physical RAM range.
+    /// Platforms that require page-table mappings return `None`.
+    fn dma_coherent_alias(paddr: PhysAddr, size: usize) -> Option<VirtAddr>;
 
     /// Prepares cached pages before the kernel creates an uncached DMA alias.
     fn dma_coherent_before_map_uncached(addr: VirtAddr, size: usize);

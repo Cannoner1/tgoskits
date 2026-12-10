@@ -16,6 +16,7 @@ default = ["arceos"]
 arceos = ["dep:ax-std", "ax-std/arceos", "ax-std/fatfs", "ax-std/nvme"]
 
 esp32p4-shell = ["dep:ax-std"]
+smp = ["ax-std/smp"]
 
 [target.'cfg(not(target_arch = "riscv32"))'.dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }

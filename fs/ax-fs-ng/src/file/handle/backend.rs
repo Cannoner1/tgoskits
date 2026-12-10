@@ -152,6 +152,15 @@ impl FileBackend {
         }
     }
 
+    pub(super) fn write_slice_at(&self, src: &[u8], offset: u64) -> VfsResult<usize> {
+        match self {
+            Self::Cached(cached) => cached.write_slice_with_completion(src, offset, |written| {
+                Self::finish_cached_write(cached, written)
+            }),
+            Self::Direct(_) | Self::Opened { .. } => self.write_at(src, offset),
+        }
+    }
+
     fn write_direct(
         io: &dyn OpenedFileIo,
         mut src: impl Read + IoBuf,
@@ -241,6 +250,15 @@ impl FileBackend {
                 }
                 Ok((total, end))
             }
+        }
+    }
+
+    pub(super) fn append_slice(&self, src: &[u8]) -> VfsResult<(usize, u64)> {
+        match self {
+            Self::Cached(cached) => cached.append_slice_with_completion(src, |written| {
+                Self::finish_cached_write(cached, written)
+            }),
+            Self::Direct(_) | Self::Opened { .. } => self.append(src),
         }
     }
 

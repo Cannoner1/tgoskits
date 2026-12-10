@@ -1659,6 +1659,8 @@ dependencies = [
  "ax-percpu",
  "ax-plat",
  "cpu-local",
+ "mmio-api",
+ "rdrive",
 ]
 
 [[package]]

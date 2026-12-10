@@ -1,46 +1,36 @@
-//! 64-bit atomic fallbacks for single-core RV32 M-mode.
+//! 64-bit atomic fallbacks for RV32 M-mode.
 //!
 //! RV32IMAC has no native 64-bit atomics. The workspace target description
 //! advertises max-atomic-width=64 so that shared kernel code can keep using
 //! AtomicU64; LLVM lowers the wide operations to the libcalls implemented
 //! here.
 //!
-//! The project scope is single-core M-mode with interrupts as the only
-//! concurrent execution. Saving mstatus.MIE around each operation makes the
-//! 32-bit load/store pair indivisible with respect to local interrupts. This
-//! is not an SMP atomic implementation.
+//! One IRQ-safe lock serializes the word pairs on both harts. All calls use
+//! sequentially consistent ordering, including those requesting weaker order.
 
 use core::{
     ops::{BitAnd, BitOr, BitXor},
     sync::atomic::{Ordering, fence},
 };
 
-#[inline]
-fn irq_save() -> usize {
-    let state: usize;
-    // SAFETY: csrrci reads mstatus and clears its MIE bit atomically.
-    unsafe {
-        core::arch::asm!("csrrci {}, mstatus, 8", out(reg) state, options(nomem, nostack));
-    }
-    state & 0x8
-}
+use crate::sync::IrqSpinLock;
 
-#[inline]
-fn irq_restore(state: usize) {
-    if state != 0 {
-        // SAFETY: restores exactly the MIE bit that irq_save observed.
-        unsafe {
-            core::arch::asm!("csrsi mstatus, 8", options(nomem, nostack));
-        }
-    }
+static WIDE_ATOMIC_LOCK: IrqSpinLock = IrqSpinLock::new();
+
+fn with_atomic_lock<T>(operation: impl FnOnce() -> T) -> T {
+    WIDE_ATOMIC_LOCK.with(|| {
+        fence(Ordering::SeqCst);
+        let result = operation();
+        fence(Ordering::SeqCst);
+        result
+    })
 }
 
 /// Loads 8 bytes as two 32-bit words.
 ///
 /// # Safety
 /// ptr must point to a valid, initialized u64, be aligned to at least four
-/// bytes, and remain live for the call. The caller must have disabled local
-/// interrupts so the two-word read is indivisible.
+/// bytes, and remain live for the call. The caller must hold the wide-atomic lock.
 #[inline]
 unsafe fn load_u64(ptr: *const u64) -> u64 {
     // SAFETY: forwarded from the caller contract.
@@ -54,8 +44,7 @@ unsafe fn load_u64(ptr: *const u64) -> u64 {
 ///
 /// # Safety
 /// ptr must point to a valid, writable u64, be aligned to at least four
-/// bytes, and remain live for the call. The caller must have disabled local
-/// interrupts so the two-word write is indivisible.
+/// bytes, and remain live for the call. The caller must hold the wide-atomic lock.
 #[inline]
 unsafe fn store_u64(ptr: *mut u64, value: u64) {
     // SAFETY: forwarded from the caller contract.
@@ -73,11 +62,8 @@ unsafe fn store_u64(ptr: *mut u64, value: u64) {
 /// ptr must point to a valid u64 that remains live for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_load_8(ptr: *const u64, _order: i32) -> u64 {
-    let state = irq_save();
-    // SAFETY: forwarded from the caller contract.
-    let value = unsafe { load_u64(ptr) };
-    irq_restore(state);
-    value
+    // SAFETY: The pointer meets the caller contract and the lock is held.
+    with_atomic_lock(|| unsafe { load_u64(ptr) })
 }
 
 /// Atomic 64-bit store, lowered from AtomicU64::store on RV32.
@@ -86,11 +72,8 @@ pub unsafe extern "C" fn __atomic_load_8(ptr: *const u64, _order: i32) -> u64 {
 /// ptr must point to a valid writable u64 that remains live for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_store_8(ptr: *mut u64, value: u64, _order: i32) {
-    let state = irq_save();
-    // SAFETY: forwarded from the caller contract.
-    unsafe { store_u64(ptr, value) };
-    fence(Ordering::SeqCst);
-    irq_restore(state);
+    // SAFETY: The pointer meets the caller contract and the lock is held.
+    with_atomic_lock(|| unsafe { store_u64(ptr, value) });
 }
 
 /// Atomic 64-bit exchange, lowered from AtomicU64::swap on RV32.
@@ -99,14 +82,12 @@ pub unsafe extern "C" fn __atomic_store_8(ptr: *mut u64, value: u64, _order: i32
 /// ptr must point to a valid writable u64 that remains live for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __atomic_exchange_8(ptr: *mut u64, value: u64, _order: i32) -> u64 {
-    let state = irq_save();
-    // SAFETY: forwarded from the caller contract.
-    let old = unsafe { load_u64(ptr) };
-    // SAFETY: forwarded from the caller contract.
-    unsafe { store_u64(ptr, value) };
-    fence(Ordering::SeqCst);
-    irq_restore(state);
-    old
+    // SAFETY: The pointer meets the caller contract and the lock is held.
+    with_atomic_lock(|| unsafe {
+        let old = load_u64(ptr);
+        store_u64(ptr, value);
+        old
+    })
 }
 
 /// Atomic 64-bit compare-exchange, lowered from AtomicU64::compare_exchange on
@@ -124,22 +105,17 @@ pub unsafe extern "C" fn __atomic_compare_exchange_8(
     _success_order: i32,
     _failure_order: i32,
 ) -> bool {
-    let state = irq_save();
-    // SAFETY: forwarded from the caller contract.
-    let current = unsafe { load_u64(ptr) };
-    // SAFETY: forwarded from the caller contract.
-    let observed = unsafe { load_u64(expected) };
-    let success = current == observed;
-    if success {
-        // SAFETY: forwarded from the caller contract.
-        unsafe { store_u64(ptr, desired) };
-    } else {
-        // SAFETY: forwarded from the caller contract.
-        unsafe { store_u64(expected, current) };
-    }
-    fence(Ordering::SeqCst);
-    irq_restore(state);
-    success
+    // SAFETY: Both pointers meet the caller contract and the lock is held.
+    with_atomic_lock(|| unsafe {
+        let current = load_u64(ptr);
+        if current == load_u64(expected) {
+            store_u64(ptr, desired);
+            true
+        } else {
+            store_u64(expected, current);
+            false
+        }
+    })
 }
 
 macro_rules! fetch_op {
@@ -150,15 +126,12 @@ macro_rules! fetch_op {
         /// ptr must point to a valid writable u64 that remains live for the call.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(ptr: *mut u64, value: u64, _order: i32) -> u64 {
-            let state = irq_save();
-            // SAFETY: forwarded from the caller contract.
-            let old = unsafe { load_u64(ptr) };
-            let new = old.$method(value);
-            // SAFETY: forwarded from the caller contract.
-            unsafe { store_u64(ptr, new) };
-            fence(Ordering::SeqCst);
-            irq_restore(state);
-            old
+            // SAFETY: The pointer meets the caller contract and the lock is held.
+            with_atomic_lock(|| unsafe {
+                let old = load_u64(ptr);
+                store_u64(ptr, old.$method(value));
+                old
+            })
         }
     };
 }

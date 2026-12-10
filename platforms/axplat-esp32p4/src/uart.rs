@@ -4,7 +4,9 @@ use core::hint::spin_loop;
 
 use ax_plat::console::ConsoleIrqEvent;
 
-use crate::{read_reg, write_reg};
+use crate::{read_reg, sync::IrqSpinLock, write_reg};
+
+static TX_LOCK: IrqSpinLock = IrqSpinLock::new();
 
 const UART0: usize = 0x500c_a000;
 const STATUS: usize = UART0 + 0x1c;
@@ -20,26 +22,41 @@ const RX_ERROR: u32 = (1 << 2) | (1 << 3);
 const RX_OVERRUN: u32 = 1 << 4;
 const RX_TIMEOUT: u32 = 1 << 8;
 const RX_IRQS: u32 = RX_FULL | RX_ERROR | RX_OVERRUN | RX_TIMEOUT;
+const RX_FIFO_CAPACITY: usize = 128;
 const RX_THRESHOLD_MASK: u32 = 0xff;
 const RX_TIMEOUT_CONFIG_MASK: u32 = (0x3ff << 2) | 1;
 
 /// Writes bytes to the polling UART0 TX console configured by the ROM.
 pub fn write_bytes(bytes: &[u8]) {
-    for &byte in bytes {
-        while (read_reg(STATUS) >> 16) & 0xff >= 128 {
-            spin_loop();
-        }
-        write_reg(UART0, byte.into());
+    // Bound how many polling writes can delay local RX and timer IRQs.
+    for chunk in bytes.chunks(16) {
+        TX_LOCK.with(|| {
+            for &byte in chunk {
+                while (read_reg(STATUS) >> 16) & 0xff >= 128 {
+                    spin_loop();
+                }
+                write_reg(UART0, byte.into());
+            }
+        });
     }
 }
 
 /// Drains the bytes already present in the FIFO. The caller masks local IRQs.
 pub(crate) fn read_bytes(bytes: &mut [u8]) -> usize {
-    let count = bytes.len().min((read_reg(STATUS) & 0xff) as usize);
+    let count = bytes.len().min(rx_fifo_len());
     for byte in &mut bytes[..count] {
         *byte = read_reg(UART0) as u8;
     }
+    // RX_FULL is sticky and can reassert after the entry acknowledgement
+    // while the FIFO is still above its threshold.
+    if count != 0 && rx_fifo_len() == 0 {
+        write_reg(INT_CLEAR, RX_FULL);
+    }
     count
+}
+
+fn rx_fifo_len() -> usize {
+    (read_reg(STATUS) & 0xff) as usize
 }
 
 /// Configures the device sources while the local CLIC line is still masked.
@@ -59,7 +76,12 @@ pub(crate) fn set_rx_irq_enabled(enabled: bool) {
     while read_reg(REG_UPDATE) & 1 != 0 {
         spin_loop();
     }
-    write_reg(INT_CLEAR, RX_ERROR | RX_OVERRUN);
+    // Drop the bytes already present when taking ownership from the ROM.
+    // A sender that keeps writing must not hold up console initialization.
+    for _ in 0..rx_fifo_len().min(RX_FIFO_CAPACITY) {
+        let _ = read_reg(UART0);
+    }
+    write_reg(INT_CLEAR, RX_IRQS);
     write_reg(INT_ENABLE, mask | RX_IRQS);
 }
 
@@ -72,7 +94,10 @@ pub(crate) fn handle_rx_irq() -> ConsoleIrqEvent {
     }
     write_reg(INT_CLEAR, pending);
     let mut events = ConsoleIrqEvent::empty();
-    events.set(ConsoleIrqEvent::RX_READY, pending & (RX_FULL | RX_TIMEOUT) != 0);
+    events.set(
+        ConsoleIrqEvent::RX_READY,
+        pending & (RX_FULL | RX_TIMEOUT) != 0,
+    );
     events.set(ConsoleIrqEvent::RX_ERROR, pending & RX_ERROR != 0);
     events.set(ConsoleIrqEvent::OVERRUN, pending & RX_OVERRUN != 0);
     events

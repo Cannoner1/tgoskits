@@ -1,4 +1,4 @@
-//! ESP32-P4 static ArceOS platform, HP CPU0 only.
+//! ESP32-P4 static ArceOS platform, for both HP cores.
 
 use core::{
     arch::{asm, global_asm},
@@ -27,7 +27,15 @@ use ax_plat::{
     time::{SchedulerClockStability, TimeIf},
 };
 
-use crate::{clic::{self, TIMER_IRQ, UART0_IRQ}, uart};
+#[cfg(feature = "smp")]
+use crate::smp::{self, IPI_IRQ};
+use crate::{
+    cache,
+    clic::{self, TIMER_IRQ, UART0_IRQ},
+    kernel_boot::CPU_COUNT,
+    sync::with_irqs_masked,
+    uart,
+};
 
 struct PlatformInfoImpl;
 
@@ -43,14 +51,31 @@ struct InitIfImpl;
 #[impl_plat_interface]
 impl InitIf for InitIfImpl {
     fn init_early(cpu_id: usize, _arg: usize) {
-        clic::setup_irq_routes();
+        clic::setup_primary_irq_routes();
         // SAFETY: platform entry bound this CPU area before ax-runtime calls
         // init_early; the scheduler and local IRQs are still offline.
         unsafe { ax_plat::time::init_scheduler_clock(cpu_id) }
             .unwrap_or_else(|error| panic!("failed to initialize scheduler clock: {error}"));
     }
 
-    fn init_later(_cpu_id: usize, _arg: usize) {}
+    #[cfg(feature = "smp")]
+    fn init_early_secondary(cpu_id: usize) {
+        ax_plat::irq::init_secondary_boot_irqs(cpu_id)
+            .unwrap_or_else(|error| panic!("failed to initialize CPU{cpu_id} IRQs: {error}"));
+        // SAFETY: CPU1 has bound its local area and remains offline with IRQs masked.
+        unsafe { ax_plat::time::init_scheduler_clock(cpu_id) }.unwrap_or_else(|error| {
+            panic!("failed to initialize CPU{cpu_id} scheduler clock: {error}")
+        });
+    }
+
+    fn init_later(_cpu_id: usize, _arg: usize) {
+        // ROM direct boot supplies neither an FDT nor ACPI tables.
+        rdrive::init(rdrive::Platform::Static)
+            .expect("failed to initialize ESP32-P4 device registry");
+    }
+
+    #[cfg(feature = "smp")]
+    fn init_later_secondary(_cpu_id: usize) {}
 }
 
 struct MemIfImpl;
@@ -82,16 +107,19 @@ impl MemIf for MemIfImpl {
         size: usize,
         attrs: IomapAttrs,
     ) -> Result<IomapDecision, IomapError> {
-        if size == 0 || addr.as_usize().checked_add(size).is_none() {
+        let start = addr.as_usize();
+        let end = start.checked_add(size).ok_or(IomapError::InvalidInput)?;
+        if size == 0 {
             return Err(IomapError::InvalidInput);
         }
-        let supported = IomapAttrs::DEVICE | IomapAttrs::CACHEABLE;
-        if attrs.bits() & !supported.bits() != 0 {
-            return Err(IomapError::Unsupported);
+        if attrs == IomapAttrs::DEVICE
+            && Self::mmio_ranges()
+                .iter()
+                .any(|&(base, len)| start >= base && end <= base + len)
+        {
+            return Ok(IomapDecision::Mapped(Self::phys_to_virt(addr)));
         }
-        // The bare-metal port has no page tables, so every valid address is
-        // already reachable through the identity mapping.
-        Ok(IomapDecision::UseGeneric(addr))
+        Err(IomapError::Unsupported)
     }
 
     fn phys_to_virt(paddr: PhysAddr) -> VirtAddr {
@@ -99,7 +127,7 @@ impl MemIf for MemIfImpl {
     }
 
     fn virt_to_phys(vaddr: VirtAddr) -> PhysAddr {
-        vaddr.as_usize().into()
+        cache::physical_address(vaddr.as_usize()).into()
     }
 
     fn virtual_address_space() -> Result<VirtualAddressSpaceLayout, VirtualAddressSpaceError> {
@@ -117,13 +145,25 @@ impl MemIf for MemIfImpl {
         false
     }
 
-    fn dcache_range(_op: DCacheOp, _addr: VirtAddr, _size: usize) {}
+    fn dcache_range(op: DCacheOp, addr: VirtAddr, size: usize) {
+        cache::sync(op, addr.as_usize(), size);
+    }
 
-    fn dma_coherent_before_map_uncached(_addr: VirtAddr, _size: usize) {}
+    fn dma_coherent_alias(paddr: PhysAddr, size: usize) -> Option<VirtAddr> {
+        cache::uncached_alias(paddr.as_usize(), size).map(VirtAddr::from)
+    }
 
-    fn dma_coherent_before_unmap_uncached(_addr: VirtAddr, _size: usize) {}
+    fn dma_coherent_before_map_uncached(addr: VirtAddr, size: usize) {
+        Self::dcache_range(DCacheOp::CleanInvalidate, addr, size);
+    }
 
-    fn dma_coherent_after_mapping_update() {}
+    fn dma_coherent_before_unmap_uncached(addr: VirtAddr, size: usize) {
+        Self::dcache_range(DCacheOp::Invalidate, addr, size);
+    }
+
+    fn dma_coherent_after_mapping_update() {
+        cache::fence();
+    }
 }
 
 struct ConsoleIfImpl;
@@ -178,6 +218,12 @@ struct PowerIfImpl;
 
 #[impl_plat_interface]
 impl PowerIf for PowerIfImpl {
+    #[cfg(feature = "smp")]
+    fn cpu_boot(cpu_id: usize) {
+        assert_eq!(cpu_id, 1, "only ESP32-P4 HP Core 1 can be started");
+        smp::boot_cpu1();
+    }
+
     fn system_off() -> ! {
         park()
     }
@@ -187,7 +233,7 @@ impl PowerIf for PowerIfImpl {
     }
 
     fn cpu_num() -> usize {
-        1
+        CPU_COUNT
     }
 }
 
@@ -196,11 +242,11 @@ struct CpuTopologyImpl;
 #[impl_plat_interface]
 impl CpuTopologyIf for CpuTopologyImpl {
     fn resolve_cpu_index(hardware_id: usize) -> Option<usize> {
-        (hardware_id == 0).then_some(0)
+        (hardware_id < CPU_COUNT).then_some(hardware_id)
     }
 
     fn cpu_capacity(cpu_index: usize) -> Option<u16> {
-        (cpu_index == 0).then_some(1024)
+        (cpu_index < CPU_COUNT).then_some(1024)
     }
 }
 
@@ -239,7 +285,7 @@ impl TimeIf for TimeIfImpl {
     fn set_oneshot_timer(deadline_ns: u64) {
         // A fractional SYSTIMER tick must not make the comparator fire before its deadline.
         let ticks = deadline_ns / 125 * 2 + (deadline_ns % 125 * 2).div_ceil(125);
-        with_irqs_masked(|| clic::program_oneshot(ticks));
+        clic::program_oneshot(ticks);
     }
 
     fn oneshot_timer_requires_irq_quiesce() -> bool {
@@ -251,7 +297,7 @@ impl TimeIf for TimeIfImpl {
     }
 
     fn cancel_oneshot_timer() {
-        with_irqs_masked(clic::cancel_oneshot);
+        clic::cancel_oneshot();
     }
 }
 
@@ -265,9 +311,18 @@ impl IrqIf for IrqIfImpl {
         Ok(())
     }
 
+    #[cfg(feature = "smp")]
+    fn init_secondary_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
+        if cpu_id != 1 || smp::current_cpu() != cpu_id {
+            return Err(IrqError::InvalidCpu);
+        }
+        clic::setup_secondary_irq_routes();
+        Ok(())
+    }
+
     fn set_enable(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
         let vector = irq.hwirq.0 as usize;
-        if irq.domain != CPU_LOCAL_IRQ_DOMAIN || !matches!(vector, TIMER_IRQ | UART0_IRQ) {
+        if irq.domain != CPU_LOCAL_IRQ_DOMAIN || !local_irq_supported(vector) {
             return Err(IrqError::Unsupported);
         }
         clic::set_line(vector, enabled);
@@ -282,7 +337,10 @@ impl IrqIf for IrqIfImpl {
         // The board routes UART0 statically to CPU0. A fixed CPU0 request
         // confirms that route without modifying an active level interrupt.
         if Some(irq) == <ConsoleIfImpl as ConsoleIf>::irq_num()
-            && matches!(affinity, IrqAffinity::Any | IrqAffinity::Fixed(ax_plat::irq::CpuId(0)))
+            && matches!(
+                affinity,
+                IrqAffinity::Any | IrqAffinity::Fixed(ax_plat::irq::CpuId(0))
+            )
         {
             return Ok(());
         }
@@ -290,24 +348,52 @@ impl IrqIf for IrqIfImpl {
     }
 
     fn handle(vector: TrapVector, origin: IrqOrigin) -> Option<IrqId> {
-        if !matches!(vector.0, TIMER_IRQ | UART0_IRQ) {
+        if !local_irq_supported(vector.0) {
             return None;
         }
         let irq = IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(vector.0 as u32));
-        ax_plat::irq::dispatch_irq_on(
-            irq,
-            ax_plat::irq::CpuId(ax_plat::percpu::this_cpu_id()),
-            origin,
-        );
+        let cpu = ax_plat::irq::CpuId(ax_plat::percpu::this_cpu_id());
+        #[cfg(feature = "smp")]
+        if vector.0 == IPI_IRQ {
+            ax_plat::irq::dispatch_ipi_irq_on(irq, cpu, origin, || smp::clear_ipi(cpu.0));
+            return Some(irq);
+        }
+        ax_plat::irq::dispatch_irq_on(irq, cpu, origin);
         Some(irq)
     }
 
+    #[cfg(feature = "smp")]
+    fn send_ipi(irq_num: IrqId, target: IpiTarget) -> Result<(), IrqError> {
+        if irq_num != Self::ipi_irq() {
+            return Err(IrqError::InvalidIrq);
+        }
+        let cpu_id = match target {
+            IpiTarget::Current => smp::current_cpu(),
+            IpiTarget::Cpu(cpu) => {
+                if cpu.0 >= CPU_COUNT {
+                    return Err(IrqError::InvalidCpu);
+                }
+                if !ax_plat::irq::is_cpu_online(cpu.0) {
+                    return Err(IrqError::CpuOffline);
+                }
+                cpu.0
+            }
+        };
+        smp::signal_ipi(cpu_id);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "smp"))]
     fn send_ipi(_irq_num: IrqId, _target: IpiTarget) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
     }
 
     fn ipi_irq() -> IrqId {
-        IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(3))
+        #[cfg(feature = "smp")]
+        let vector = IPI_IRQ as u32;
+        #[cfg(not(feature = "smp"))]
+        let vector = 3;
+        IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(vector))
     }
 
     fn resolve_source(_source: IrqSource) -> Result<IrqId, IrqError> {
@@ -317,6 +403,14 @@ impl IrqIf for IrqIfImpl {
     fn resolve_percpu(hwirq: HwIrq) -> Result<IrqId, IrqError> {
         Ok(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
     }
+}
+
+fn local_irq_supported(vector: usize) -> bool {
+    #[cfg(feature = "smp")]
+    if vector == IPI_IRQ {
+        return true;
+    }
+    vector == TIMER_IRQ || (vector == UART0_IRQ && crate::smp::current_cpu() == 0)
 }
 
 fn ram_ranges() -> &'static [RawRange] {
@@ -333,27 +427,14 @@ fn ram_ranges() -> &'static [RawRange] {
 }
 
 fn current_ticks() -> u64 {
-    // SYSTIMER has a shared snapshot latch even on this single CPU.
-    with_irqs_masked(clic::counter)
-}
-
-fn with_irqs_masked<T>(f: impl FnOnce() -> T) -> T {
-    let status: usize;
-    // SAFETY: Save and clear only this hart's MIE bit, with a compiler memory barrier.
-    unsafe { asm!("csrrci {}, mstatus, 8", out(reg) status, options(nostack)) };
-    let result = f();
-    if status & 8 != 0 {
-        // SAFETY: Release the IRQ exclusion only if the caller owned enabled IRQs.
-        unsafe { asm!("fence iorw, iorw", "csrsi mstatus, 8", options(nostack)) };
-    }
-    result
+    clic::counter()
 }
 
 fn park() -> ! {
     // SAFETY: Terminal path; prevent further IRQ delivery.
     unsafe { asm!("csrci mstatus, 8", options(nostack)) };
     loop {
-        // SAFETY: CPU0 is no longer servicing work.
+        // SAFETY: The calling HP core is no longer servicing work.
         unsafe { asm!("wfi", options(nostack)) };
     }
 }
@@ -373,19 +454,19 @@ unsafe extern "C" {
     fn __axplat_trap_vector();
 }
 
-/// Install the boot CPU's CLIC non-vectored machine trap entry.
+/// Install the calling HP core's CLIC non-vectored machine trap entry.
 ///
 /// # Safety
-/// Call once from validated v3.x M-mode startup on CPU0 with MIE off and CPU1 parked.
+/// Call once per HP core from validated v3.x M-mode startup with local MIE off.
 pub(super) unsafe fn init_trap() {
     let entry = __axplat_trap_vector as *const () as usize | 3;
-    // SAFETY: CPU0 boot owns mtvec and mintthresh; MIE is off and the vector is aligned.
+    // SAFETY: Both CSRs are core-local; MIE is off and the vector is aligned.
     unsafe { asm!("csrw mtvec, {}", "csrwi 0x347, 31", in(reg) entry, options(nostack)) };
 }
 
 extern "C" fn trap_handler(frame: &TrapFrame) {
-    let vector = frame.mcause & 0x3f;
-    if frame.mcause >> 31 != 0 && matches!(vector, TIMER_IRQ | UART0_IRQ) {
+    let vector = frame.mcause & 0xfff;
+    if frame.mcause >> 31 != 0 && local_irq_supported(vector) {
         ax_cpu::trap::dispatch_irq(vector, frame.origin(), Some(frame.interrupted_context()));
     } else {
         panic!(

@@ -315,6 +315,38 @@ BUSY/TXFF，且 entry/exit 仍增长，先核对重复初始化及发送使能�
 
 SMP4、ITS、NVMe 测试停滞时，先采样各核调用栈和实际中断标识，再从当前设备树或 `PRIMARY_GICR_PHYS_BASE` 确认 redistributor 地址，读取各核 `GICR_PENDBASER` 的地址字段。所有地址必须独立；不能仅凭分配指针不同或某次完整套件通过就认定正确。保留原来的测试配置，不通过改用 GICv2、关闭 ITS 或改成单核绕过缺陷。
 
+## ESP32-P4 v3.x ROM 直启
+
+通过平台 crate `axplat-esp32p4` 从 flash `0x40000000` 直启，ROM 在 magic 后的
+`0x40000008` 进入 `_head`。检查 flash `0x2000` 的二级启动头无效、L2 RAM 的
+`.data` 复制和 `.bss` 清零完成，再检查 CPU 区域和 CLIC 向量是否已发布。
+两个 HP 核均以 RV32IMAC 软浮点 ABI 运行。早期出错时检查 UART0 和板卡 revision，
+随后通过应用定时睡眠恢复核对 SYSTIMER 单次中断与调度。构建、烧录和串口
+判定见[板卡说明](../../../../platforms/axplat-esp32p4/README.md)。
+完整交互验证用 `bash scripts/p4/build.sh` 生成 `arceos-esp32p4-shell.bin`，看到
+`arceos:/$` 后用写文件并回读确认 UART0 中断与 RAMFS。需要隔离文件系统因素时，
+用 `bash scripts/p4/build.sh hello` 构建只验证定时唤醒和串口的镜像。
+
+Shell 默认启用两个 HP 核。仅 CPU0 复制 `.data`、清 `.bss` 并发布双份逐 CPU 区域。
+释放 CPU1 前检查其缓存总线、PMU stall、时钟和复位，核对写入
+`BOOT_ADDR_HP_CORE1` 的二级入口地址和 12 KiB 栈。CPU1 绑定独立 CPU 区域并安装
+本核陷阱向量后进入运行时，不重复初始化共享设备。CLIC 16 分别接 SYSTIMER Target 0
+和 Target 2，CLIC 19 接各核的 `FROM_CPU_INTR`，UART0 只接 CPU0。
+双核停在定时或唤醒流程时，检查对应核的比较器、中断矩阵、`mintthresh` 和
+`mintstatus.mil`，尤其是陷阱进入 Rust 前带中断位和 MPIL=0 的合成 `mret`。
+共享的定时器寄存器和 RV32 64 位原子回退都需要跨核锁和本地 IRQ 排除。
+
+ROM 直启没有 FDT 或 ACPI。分配器和调度器就绪后，平台 `init_later` 通过
+`rdrive::Platform::Static` 建立注册表，再由运行时载入并探测链接登记项。UART0
+继续走 HAL 原始控制台路径。看到 `rdrive is not initialized` 时检查该顺序。
+M-mode 不使用分页。驱动寄存器窗口使用恒等映射，片上 HP SRAM 的 DMA 非缓存别名
+使用硬件偏移 `0x4000_0000`。验证 DMA 时分别检查设备使用的原始地址、CPU 使用的
+别名和切换前后的 L1 数据缓存维护。ESP32-P4 v3.1 及更新修订的 Shell
+在创建 RAMFS 前初始化并验证 PSRAM 映射。检查 `RAMFS PSRAM` 日志的地址和探测
+容量，再写入、读取并删除文件。PSRAM 由独立的 RAMFS 数据页池持有，通用堆
+只接收片上 SRAM。若报告 PSRAM 不可用，先核对硅片修订、MPLL、PSRAM 容量与
+时序校准结果；不要把外部窗口直接标作可用内存，也不要用 SRAM 页掩盖初始化失败。
+
 ## RISC-V 扁平设备树多处理器
 
 - 只枚举固件标为可用的处理器节点。没有 `status` 表示可用，`okay` 或 `ok` 表示可用，`disabled` 必须跳过。

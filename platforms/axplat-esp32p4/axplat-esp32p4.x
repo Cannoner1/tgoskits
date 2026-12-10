@@ -1,9 +1,10 @@
-/* ESP32-P4 v3.x ROM direct boot. XIP in the ROM flash mapping; only writable
- * state and the CPU0 stack occupy L2 RAM below the ROM buffers. */
+/* ESP32-P4 v3.x ROM direct boot. Writable state and boot stacks occupy
+ * L2 RAM below the ROM buffers. */
 OUTPUT_ARCH(riscv)
 ENTRY(_head)
 PROVIDE(AX_LINKER_LOAD_OFFSET = 0);
 VM_LOAD_ADDRESS = 0x40000000;
+CPU1_PRESENT = DEFINED(__axplat_secondary_entry);
 
 MEMORY {
     FLASH (rx) : ORIGIN = 0x40000000, LENGTH = 16M
@@ -13,6 +14,7 @@ MEMORY {
 SECTIONS {
     .head.text : {
         KEEP(*(.head.text))
+        KEEP(*(.head.text.secondary))
     } > FLASH
     /* Leave the ROM's normal-boot header at flash offset 0x2000 invalid. */
     .text ORIGIN(FLASH) + 0x3000 : ALIGN(16) {
@@ -56,16 +58,20 @@ SECTIONS {
         __percpu_runtime_start = .;
         . += SIZEOF(.percpu.template);
         . = ALIGN(MAX(64, ALIGNOF(.percpu.template)));
-        __percpu_runtime_end = .;
+        __percpu_runtime_stride_end = .;
+        . += CPU1_PRESENT * (__percpu_runtime_stride_end - __percpu_runtime_start);
         __bss_stop = .;
     } > RAM
     .stack (NOLOAD) : ALIGN(16) {
         __cpu0_stack = .;
-        /* Startup plus a scheduler/IRQ-return stack may coexist on CPU0. */
-        . += 32K;
+        /* Leave room for the second scheduler and its worker stacks in SMP. */
+        . += CPU1_PRESENT ? 16K : 32K;
         __cpu0_stack_top = .;
+        __cpu1_stack = .;
+        . += CPU1_PRESENT * 12K;
+        __cpu1_stack_top = .;
     } > RAM
-    __kernel_code_end = ALIGN(__cpu0_stack_top, 4096);
+    __kernel_code_end = ALIGN(__cpu1_stack_top, 4096);
     __heap_limit = (ORIGIN(RAM) + LENGTH(RAM)) & ~4095;
     _end = __kernel_code_end;
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment .note .note.*) }

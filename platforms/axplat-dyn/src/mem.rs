@@ -236,6 +236,10 @@ impl MemIf for MemIfImpl {
         somehal::cache::dcache_range(to_somehal_dcache_op(op), addr.as_usize() as *const u8, size);
     }
 
+    fn dma_coherent_alias(_paddr: PhysAddr, _size: usize) -> Option<VirtAddr> {
+        None
+    }
+
     fn dma_coherent_before_map_uncached(addr: VirtAddr, size: usize) {
         somehal::cache::dma_coherent_before_map_uncached(addr.as_usize() as *const u8, size);
     }
