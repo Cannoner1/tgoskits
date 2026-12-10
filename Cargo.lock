@@ -447,6 +447,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arceos-rtos-demo"
+version = "0.1.0"
+dependencies = [
+ "ax-runtime",
+ "ax-std",
+]
+
+[[package]]
 name = "arceos-scheduler-latency-bench"
 version = "0.1.0"
 dependencies = [
@@ -1319,6 +1327,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ax-rtos-core"
+version = "0.1.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
 name = "ax-runtime"
 version = "0.13.5"
 dependencies = [
@@ -1404,6 +1419,7 @@ dependencies = [
 name = "ax-task"
 version = "0.8.4"
 dependencies = [
+ "ax-rtos-core",
  "ax-sched",
  "axpanic",
  "cfg-if",

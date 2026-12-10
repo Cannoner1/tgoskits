@@ -5,7 +5,8 @@ extern crate alloc;
 use alloc::{string::String, sync::Arc};
 use core::{cell::UnsafeCell, num::NonZeroU64};
 
-use ax_api::task::{self as api, AxTaskHandle};
+pub use ax_api::task::AxCpuMask as CpuMask;
+use ax_api::task::{self as api, AxCpuMask, AxSchedulePolicy, AxTaskHandle};
 
 use crate::{StdError, StdResult};
 
@@ -49,7 +50,10 @@ pub struct Builder {
     name: Option<String>,
     // The size of the stack for the spawned thread in bytes
     stack_size: Option<usize>,
-    policy: Option<api::SchedulePolicy>,
+    // Optional explicit scheduling policy (Fair, FIFO, RoundRobin, or Deadline)
+    policy: Option<AxSchedulePolicy>,
+    // Optional initial CPU affinity mask
+    affinity: Option<AxCpuMask>,
 }
 
 impl Builder {
@@ -60,6 +64,7 @@ impl Builder {
             name: None,
             stack_size: None,
             policy: None,
+            affinity: None,
         }
     }
 
@@ -75,21 +80,25 @@ impl Builder {
         self
     }
 
-    /// Sets the policy before the new thread can run.
-    pub fn policy(mut self, policy: api::SchedulePolicy) -> Self {
+    /// Sets the initial scheduling policy (Fair, FIFO, RoundRobin, or Deadline).
+    pub fn policy(mut self, policy: AxSchedulePolicy) -> Builder {
         self.policy = Some(policy);
         self
     }
 
     /// Selects FIFO with a zero-based RT priority (0..=98, larger runs first).
-    ///
-    /// Maps these levels onto the kernel's 1..=99 fixed priorities.
     pub fn rt_priority(self, priority: u8) -> StdResult<Self> {
         Ok(
-            self.policy(api::SchedulePolicy::fifo(super::zero_based_rt_priority(
+            self.policy(AxSchedulePolicy::fifo(super::zero_based_rt_priority(
                 priority,
             )?)),
         )
+    }
+
+    /// Restricts initial and subsequent CPU placement for the new thread.
+    pub fn affinity(mut self, affinity: AxCpuMask) -> Builder {
+        self.affinity = Some(affinity);
+        self
     }
 
     /// Spawns a new thread by taking ownership of the `Builder`, and returns an
@@ -137,9 +146,15 @@ impl Builder {
             drop(their_packet);
         };
 
-        let task = match self.policy {
-            Some(policy) => api::ax_spawn_with_policy(main, name, stack_size, policy)?,
-            None => api::ax_spawn(main, name, stack_size),
+        let task = match (self.policy, self.affinity) {
+            (None, None) => api::ax_spawn(main, name, stack_size),
+            (policy, affinity) => api::ax_spawn_with_policy(
+                main,
+                name,
+                stack_size,
+                policy.unwrap_or_default(),
+                affinity,
+            )?,
         };
         Ok(JoinHandle {
             thread: Thread::from_id(task.id()),
@@ -159,6 +174,16 @@ impl Default for Builder {
 pub fn current() -> Thread {
     let id = api::ax_current_task_id();
     Thread::from_id(id)
+}
+
+/// Returns the base scheduling policy of the calling thread.
+pub fn current_policy() -> StdResult<AxSchedulePolicy> {
+    Ok(api::ax_current_policy()?)
+}
+
+/// Returns the effective scheduling policy of the calling thread (including PI boost).
+pub fn current_effective_policy() -> StdResult<AxSchedulePolicy> {
+    Ok(api::ax_current_effective_policy()?)
 }
 
 /// Spawns a new thread, returning a [`JoinHandle`] for it.
@@ -202,6 +227,17 @@ impl<T> JoinHandle<T> {
     /// Extracts a handle to the underlying thread.
     pub fn thread(&self) -> &Thread {
         &self.thread
+    }
+
+    /// Updates the scheduling policy of this thread.
+    pub fn set_policy(&self, policy: AxSchedulePolicy) -> StdResult<()> {
+        api::ax_set_task_policy(&self.native, policy)?;
+        Ok(())
+    }
+
+    /// Returns the effective scheduling policy of this thread (including PI boost).
+    pub fn effective_policy(&self) -> StdResult<AxSchedulePolicy> {
+        Ok(api::ax_task_effective_policy(&self.native)?)
     }
 
     /// Waits for the associated thread to finish.

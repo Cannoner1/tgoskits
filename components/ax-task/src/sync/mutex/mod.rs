@@ -46,6 +46,31 @@ impl core::fmt::Display for PiMutexLockInterrupted {
 
 impl core::error::Error for PiMutexLockInterrupted {}
 
+/// Absolute deadline expired while waiting for a PI mutex.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PiMutexLockTimedOut;
+
+impl core::fmt::Display for PiMutexLockTimedOut {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("PI mutex wait timed out")
+    }
+}
+
+impl core::error::Error for PiMutexLockTimedOut {}
+
+/// Deadline-bounded acquisition for a PI mutex.
+pub trait TimedMutexExt<T: ?Sized> {
+    /// Acquires this mutex before `deadline`, returning [`PiMutexLockTimedOut`]
+    /// if the deadline expires before ownership is granted.
+    ///
+    /// A published ownerless handoff wins over timeout cancellation so lock
+    /// ownership is never dropped or leaked.
+    fn lock_until(
+        &self,
+        deadline: crate::time::MonotonicDeadline,
+    ) -> Result<MutexGuard<'_, T>, PiMutexLockTimedOut>;
+}
+
 /// Linux rtmutex-style interruptible acquisition for a PI mutex.
 pub trait InterruptibleMutexExt<T: ?Sized> {
     /// Acquires this mutex unless `should_interrupt` becomes true while the
@@ -231,6 +256,34 @@ impl<'lock> PiMutexAlgorithm<'lock> {
         }
     }
 
+    fn lock_pi_until(
+        &self,
+        deadline: crate::time::MonotonicDeadline,
+    ) -> Result<(), PiMutexLockTimedOut> {
+        task_result(
+            crate::thread::current::validate_sleeping_lock_context(),
+            "validate timed sleeping lock context",
+        );
+        match capture_current_and_prepare_slow(
+            || {
+                task_result(
+                    crate::thread::current::current_thread_token(),
+                    "capture current PI mutex task",
+                )
+            },
+            |current| self.try_or_observe_current_token(current.id().into()),
+            || {
+                task_result(
+                    crate::thread::current::validate_blocking_context(),
+                    "validate PI mutex blocking context",
+                );
+            },
+        ) {
+            LockEntry::Acquired => Ok(()),
+            LockEntry::Contended(current) => self.lock_contended_until(current, deadline),
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn lock_contended(&self, current: crate::thread::CurrentThreadToken) {
@@ -307,6 +360,56 @@ impl<'lock> PiMutexAlgorithm<'lock> {
                 task_result(
                     crate::runtime::sync::pi_park_current_once(&token),
                     "park interruptible PI mutex waiter",
+                );
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_contended_until(
+        &self,
+        current: crate::thread::CurrentThreadToken,
+        deadline: crate::time::MonotonicDeadline,
+    ) -> Result<(), PiMutexLockTimedOut> {
+        if crate::runtime::task_runtime::monotonic_now().reached(deadline) {
+            return Err(PiMutexLockTimedOut);
+        }
+        let current_id = current.id().into();
+        let sequence = self.next_waiter_sequence.fetch_add(1, Ordering::Relaxed);
+        let lock = core_result(self.core.mutex_ref(), "borrow PI mutex identity");
+        let token = match task_result(
+            crate::runtime::sync::pi_mutex_lock_slow(lock, &current, sequence),
+            "register timed PI mutex waiter",
+        ) {
+            PiMutexLockResult::Acquired => return Ok(()),
+            PiMutexLockResult::Waiting(token) => token,
+        };
+        debug_assert_eq!(token.thread_id(), current_id);
+
+        loop {
+            if self.try_claim_waiter(&token, &current) {
+                return Ok(());
+            }
+            if crate::runtime::task_runtime::monotonic_now().reached(deadline) {
+                match task_result(
+                    crate::runtime::sync::pi_wait_try_cancel(&token),
+                    "cancel timed PI mutex waiter",
+                ) {
+                    PiWaitCancelOutcome::Cancelled => {
+                        task_result(
+                            crate::runtime::sync::pi::cancel_prepared_pi_park(&token),
+                            "cancel prepared timed PI mutex park",
+                        );
+                        return Err(PiMutexLockTimedOut);
+                    }
+                    PiWaitCancelOutcome::HandoffPending => continue,
+                }
+            }
+            if !token.can_claim() && !self.spin_on_owner(&token) {
+                task_result(
+                    crate::runtime::sync::pi_park_current_until(&token, Some(deadline)),
+                    "park timed PI mutex waiter",
                 );
             }
         }
@@ -486,6 +589,13 @@ impl MutexBackend {
         self.algorithm().lock_pi_interruptible(should_interrupt)
     }
 
+    fn lock_pi_until(
+        &self,
+        deadline: crate::time::MonotonicDeadline,
+    ) -> Result<(), PiMutexLockTimedOut> {
+        self.algorithm().lock_pi_until(deadline)
+    }
+
     fn try_lock_pi(&self) -> bool {
         self.algorithm().try_lock_pi()
     }
@@ -512,6 +622,19 @@ impl MutexBackend {
     ) -> Result<(), PiMutexLockInterrupted> {
         let lockdep = lockdep::LockdepAcquire::prepare_nested(self, false, subclass);
         let result = self.lock_pi_interruptible(should_interrupt);
+        lockdep.finish(result.is_ok());
+        result
+    }
+
+    #[cfg(feature = "lockdep")]
+    #[track_caller]
+    fn lock_until_nested(
+        &self,
+        subclass: LockSubclass,
+        deadline: crate::time::MonotonicDeadline,
+    ) -> Result<(), PiMutexLockTimedOut> {
+        let lockdep = lockdep::LockdepAcquire::prepare_nested(self, false, subclass);
+        let result = self.lock_pi_until(deadline);
         lockdep.finish(result.is_ok());
         result
     }
@@ -617,6 +740,25 @@ impl<T: ?Sized> InterruptibleMutexExt<T> for Mutex<T> {
         raw.lock_interruptible_nested(super::lockdep::DEFAULT_LOCK_SUBCLASS, should_interrupt)?;
         #[cfg(not(feature = "lockdep"))]
         raw.lock_pi_interruptible(should_interrupt)?;
+
+        // SAFETY: the raw acquisition above established current as owner.
+        Ok(unsafe { self.make_guard_unchecked() })
+    }
+}
+
+impl<T: ?Sized> TimedMutexExt<T> for Mutex<T> {
+    #[track_caller]
+    fn lock_until(
+        &self,
+        deadline: crate::time::MonotonicDeadline,
+    ) -> Result<MutexGuard<'_, T>, PiMutexLockTimedOut> {
+        // SAFETY: this reference is used only for the matching acquisition;
+        // the returned guard retains the safe mutex borrow.
+        let raw = unsafe { self.raw() };
+        #[cfg(feature = "lockdep")]
+        raw.lock_until_nested(super::lockdep::DEFAULT_LOCK_SUBCLASS, deadline)?;
+        #[cfg(not(feature = "lockdep"))]
+        raw.lock_pi_until(deadline)?;
 
         // SAFETY: the raw acquisition above established current as owner.
         Ok(unsafe { self.make_guard_unchecked() })

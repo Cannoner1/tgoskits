@@ -12,9 +12,10 @@ use crate::{
         CurrentThreadToken, ParkPrepare, TaskError, ThreadCore, ThreadId,
         current::{
             acquire_blocking_permit, current_thread_core_arc,
-            park::{cancel_current_park, commit_current_park},
+            park::{arm_current_park_deadline, cancel_current_park, commit_current_park},
         },
     },
+    time::MonotonicDeadline,
 };
 
 pub(crate) enum PiParkAttempt {
@@ -67,6 +68,15 @@ pub fn pi_mutex_lock_slow(
 /// wake returns control to the rtmutex state loop instead of being consumed by
 /// an inner uninterruptible wait.
 pub fn pi_park_current_once(token: &PiWaitToken) -> Result<(), TaskError> {
+    pi_park_current_until(token, None)
+}
+
+/// Performs one scheduler park attempt for a PI waiter with an optional
+/// absolute monotonic deadline.
+pub fn pi_park_current_until(
+    token: &PiWaitToken,
+    deadline: Option<MonotonicDeadline>,
+) -> Result<(), TaskError> {
     let system = runtime_task_system()?;
     let prepared = if let Some(ticket) = token.take_prepared_park() {
         let current = current_thread_core_arc()?;
@@ -87,6 +97,12 @@ pub fn pi_park_current_once(token: &PiWaitToken) -> Result<(), TaskError> {
     if token.can_claim() || token.is_granted() {
         cancel_current_park(&current, &mut ticket)?;
         return Ok(());
+    }
+    if let Some(deadline) = deadline
+        && let Err(error) = arm_current_park_deadline(&current, &mut ticket, deadline)
+    {
+        cancel_current_park(&current, &mut ticket)?;
+        return Err(error);
     }
     commit_current_park(&current, &mut ticket).map(|_| ())
 }

@@ -34,8 +34,8 @@ fn wait_until_blocked<T>(handle: &JoinHandle<T>) {
 }
 
 fn priority_wakes(use_semaphore: bool) {
-    let gate = Arc::new(Semaphore::new(0));
-    let waiters = Arc::new(WaitQueue::new());
+    let gate = Arc::new(Semaphore::new_priority(0));
+    let waiters = Arc::new(WaitQueue::new_priority());
     let completed = Arc::new(Queue::new(NonZeroUsize::new(3).unwrap()));
     let spawn = |id, priority| {
         let gate = gate.clone();

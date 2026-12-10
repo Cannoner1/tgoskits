@@ -68,6 +68,7 @@ pub mod env;
 pub mod io;
 pub mod os;
 pub mod process;
+pub mod rtos;
 pub mod sync;
 pub mod thread;
 pub mod time;

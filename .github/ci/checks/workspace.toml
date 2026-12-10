@@ -38,3 +38,19 @@ timeout_minutes = 30
 command = '''
 cargo build --manifest-path fs/rsext4/fuzz/Cargo.toml --bins
 '''
+
+[[check]]
+id = "test-rtos-loom-and-host"
+name = "RTOS loom & host tests"
+runner = "ubuntu-base"
+timeout_minutes = 30
+command = '''
+cargo test -p ax-rtos-core -- --nocapture
+cargo test -p ax-task \
+  --test rt_priority_order \
+  --test pi_mutex_entry \
+  --test lifecycle_state \
+  -- --nocapture
+cargo test -p ax-api --features host-test -- --nocapture
+cargo test -p ax-std --features host-test --test freertos_host -- --nocapture
+'''

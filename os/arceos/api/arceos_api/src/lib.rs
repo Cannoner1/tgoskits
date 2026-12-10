@@ -99,8 +99,15 @@ pub mod task {
         pub type DeadlinePolicy;
         pub type DeadlineFlags;
         pub type AxWaitQueueHandle;
+        pub type AxWaitOrder;
         pub type AxCpuMask;
         pub type MutexBackend;
+        pub type AxSchedulePolicy;
+        pub type AxRtPriority;
+        pub type AxNice;
+        pub type AxFairMode;
+        pub type AxDeadlinePolicy;
+        pub type AxDeadlineFlags;
     }
 
     define_api! {
@@ -127,15 +134,25 @@ pub mod task {
             name: alloc::string::String,
             stack_size: usize
         ) -> AxTaskHandle;
-        /// Spawns a task with its scheduling policy installed before first dispatch.
+        /// Spawns a new task with an explicit scheduling policy and optional CPU affinity.
         pub fn ax_spawn_with_policy(
             f: impl FnOnce() + Send + 'static,
             name: alloc::string::String,
             stack_size: usize,
-            policy: SchedulePolicy
+            policy: AxSchedulePolicy,
+            cpumask: Option<AxCpuMask>
         ) -> crate::ApiResult<AxTaskHandle>;
-        /// Changes the current task's scheduling class, including Deadline parameters.
-        pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult;
+
+        /// Updates the scheduling policy of the current task (Fair, FIFO, RoundRobin, or Deadline).
+        pub fn ax_set_current_policy(policy: AxSchedulePolicy) -> crate::ApiResult;
+        /// Returns the base scheduling policy of the current task.
+        pub fn ax_current_policy() -> crate::ApiResult<AxSchedulePolicy>;
+        /// Returns the effective scheduling policy of the current task (including PI boost).
+        pub fn ax_current_effective_policy() -> crate::ApiResult<AxSchedulePolicy>;
+        /// Updates the scheduling policy of the specified task.
+        pub fn ax_set_task_policy(task: &AxTaskHandle, policy: AxSchedulePolicy) -> crate::ApiResult;
+        /// Returns the effective scheduling policy of the specified task.
+        pub fn ax_task_effective_policy(task: &AxTaskHandle) -> crate::ApiResult<AxSchedulePolicy>;
         /// Waits for the given task to exit, and returns its exit code (the
         /// argument of [`ax_exit`]).
         #[track_caller]

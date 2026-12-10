@@ -23,6 +23,7 @@ members = [
     "components/ax-cgroup",
     "components/ax-config",
     "components/ax-lazyinit",
+    "components/ax-rtos-core",
     "components/ax-task",
     "components/axbacktrace",
     "components/axcpu",
@@ -202,6 +203,7 @@ ax-riscv-plic = { version = "0.4", path = "drivers/intc/riscv_plic" }
 ax-runtime = { version = "0.13.5", path = "os/arceos/modules/axruntime" }
 ax-std = { version = "0.7.5", path = "os/arceos/ulib/axstd", default-features = false }
 ax-sync = { version = "0.6", path = "os/arceos/modules/axsync" }
+ax-rtos-core = { version = "0.1", path = "components/ax-rtos-core" }
 ax-task = { version = "0.8", path = "components/ax-task" }
 ax-tracepoint = { version = "0.6", path = "components/ax-tracepoint" }
 axtest = { version = "0.5", path = "components/axtest/axtest" }

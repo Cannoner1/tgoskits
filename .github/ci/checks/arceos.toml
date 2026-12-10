@@ -184,3 +184,38 @@ cargo xtask arceos test board --board orangepi-5-plus --test-case kernel,pmu-use
 kind = "arceos-board"
 board = "orangepi-5-plus"
 cases = ["kernel", "pmu-user"]
+
+[[check]]
+id = "test-arceos-rtos-demo-x86-64"
+impact_targets = ["arceos:x86_64"]
+name = "QEMU x86_64 · RTOS demo"
+runner = "ubuntu-base"
+timeout_minutes = 30
+command = '''
+cargo xtask arceos qemu -p arceos-rtos-demo \
+  --arch x86_64 \
+  --qemu-config apps/arceos/rtos-demo/qemu-x86_64.toml
+'''
+
+[[check]]
+id = "test-arceos-rtos-demo-riscv64"
+impact_targets = ["arceos:riscv64"]
+name = "QEMU riscv64 · RTOS demo"
+runner = "ubuntu-base"
+timeout_minutes = 30
+command = '''
+cargo xtask arceos qemu -p arceos-rtos-demo \
+  --arch riscv64 \
+  --qemu-config apps/arceos/rtos-demo/qemu-riscv64.toml
+'''
+
+[[check]]
+id = "test-arceos-rv32-mmode"
+impact_targets = ["arceos:riscv64"]
+name = "RV32 M-mode QEMU & ESP32-P4 ELF"
+runner = "ubuntu-base"
+timeout_minutes = 25
+cache_key = ""
+command = '''
+bash scripts/test/verify_rv32_mmode_rtos.sh
+'''

@@ -17,6 +17,7 @@ lockdep = ["dep:axpanic"]
 smp = []
 
 [dependencies]
+ax-rtos-core.workspace = true
 ax-sched.workspace = true
 axpanic = { workspace = true, optional = true }
 cfg-if.workspace = true
