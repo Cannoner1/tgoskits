@@ -1,7 +1,8 @@
-//! ESP32-P4 HP CPU0 boot and early UART0 console.
+//! ESP32-P4 HP core boot and early UART0 console.
 #![no_std]
 #![cfg(target_arch = "riscv32")]
 
+mod cache;
 mod clic;
 
 use core::ptr::without_provenance_mut;
@@ -9,9 +10,13 @@ use core::ptr::without_provenance_mut;
 #[path = "../../rv32-m-atomic.rs"]
 mod atomic;
 mod kernel_boot;
+mod psram;
 mod runtime;
+mod smp;
+mod sync;
 mod uart;
 pub use kernel_boot::*;
+pub use psram::{PsramError, PsramInfo, init_ramfs_psram};
 pub use uart::write_bytes;
 
 /// This platform has no persistent epoch clock.

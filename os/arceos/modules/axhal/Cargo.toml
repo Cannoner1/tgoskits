@@ -10,6 +10,7 @@ license.workspace = true
 [features]
 smp = [
     "axplat-dyn/smp",
+    "axplat-esp32p4?/smp",
     "ax-plat/smp",
 ]
 fp-simd = [

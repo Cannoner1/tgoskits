@@ -138,10 +138,7 @@ fn validate_dma_allocation(
 
 impl_trait! {
     impl Klib for KlibImpl {
-        /// Map a physical region by delegating to the memory manager (`axmm`).
-        ///
-        /// This function forwards the request to `ax_mm::iomap` and returns the
-        /// resulting virtual address wrapped in a `KlibResult`.
+        /// Map a physical region using page tables or a permanent platform mapping.
         fn mem_iomap(addr: PhysAddr, size: usize) -> KlibResult<VirtAddr> {
             #[cfg(all(feature = "host-test", not(target_os = "none")))]
             if let Some(result) = try_host_iomap(addr, size) {
@@ -153,8 +150,15 @@ impl_trait! {
             }
             #[cfg(not(feature = "paging"))]
             {
-                let _ = (addr, size);
-                Err(KlibError::Unsupported)
+                use ax_hal::mem::{IomapAttrs, IomapDecision, IomapError};
+
+                match ax_hal::mem::prepare_iomap(addr, size, IomapAttrs::DEVICE) {
+                    Ok(IomapDecision::Mapped(addr)) => Ok(addr),
+                    Err(IomapError::InvalidInput) => Err(KlibError::InvalidInput),
+                    Ok(IomapDecision::UseGeneric(_)) | Err(IomapError::Unsupported) => {
+                        Err(KlibError::Unsupported)
+                    }
+                }
             }
         }
 
@@ -199,8 +203,24 @@ impl_trait! {
             }
             #[cfg(not(feature = "paging"))]
             {
-                let _ = (addr, size);
-                DmaCoherentMappingOutcome::NotStarted(KlibError::Unsupported)
+                if size == 0 {
+                    return DmaCoherentMappingOutcome::Mapped(addr);
+                }
+                let start = VirtAddr::from_usize(addr.as_ptr().addr());
+                let phys = ax_hal::mem::virt_to_phys(start);
+                let Some(alias) = ax_hal::mem::dma_coherent_alias(phys, size) else {
+                    return DmaCoherentMappingOutcome::NotStarted(KlibError::Unsupported);
+                };
+                // The input must be the allocator address, not an existing alias.
+                if start == alias || ax_hal::mem::phys_to_virt(phys) != start {
+                    return DmaCoherentMappingOutcome::NotStarted(KlibError::BadAddress);
+                }
+                let Some(alias) = NonNull::new(alias.as_mut_ptr()) else {
+                    return DmaCoherentMappingOutcome::NotStarted(KlibError::BadAddress);
+                };
+                ax_hal::mem::dma_coherent_before_map_uncached(start, size);
+                ax_hal::mem::dma_coherent_after_mapping_update();
+                DmaCoherentMappingOutcome::Mapped(alias)
             }
         }
 
@@ -219,8 +239,20 @@ impl_trait! {
             }
             #[cfg(not(feature = "paging"))]
             {
-                let _ = (addr, size);
-                Err(KlibError::Unsupported)
+                if size == 0 {
+                    return Ok(());
+                }
+                let alias = VirtAddr::from_usize(addr.as_ptr().addr());
+                let phys = ax_hal::mem::virt_to_phys(alias);
+                let expected = ax_hal::mem::dma_coherent_alias(phys, size)
+                    .ok_or(KlibError::Unsupported)?;
+                let start = ax_hal::mem::phys_to_virt(phys);
+                if alias != expected || alias == start {
+                    return Err(KlibError::BadAddress);
+                }
+                ax_hal::mem::dma_coherent_before_unmap_uncached(start, size);
+                ax_hal::mem::dma_coherent_after_mapping_update();
+                Ok(())
             }
         }
 

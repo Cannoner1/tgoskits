@@ -23,7 +23,13 @@ use crate::{
     },
 };
 
-const RAW_RX_CAPACITY: usize = 4_096;
+// The P4 shell accepts 256-byte commands and shares its small SRAM heap with RAMFS.
+const RAW_RX_CAPACITY: usize = if cfg!(all(feature = "esp32p4", target_arch = "riscv32")) {
+    512
+} else {
+    4_096
+};
+const RAW_RX_IRQ_BUDGET: usize = 4_096;
 
 static RAW_INPUT: OnceLock<RuntimeResult<Arc<RawInputRuntime>>> = OnceLock::new();
 
@@ -186,7 +192,7 @@ fn drain_raw_input(
 ) -> bool {
     let mut published = false;
     let mut bytes = [0u8; 64];
-    let mut budget = RAW_RX_CAPACITY;
+    let mut budget = RAW_RX_IRQ_BUDGET;
     while budget != 0 {
         let limit = bytes.len().min(budget);
         let count = read(&mut bytes[..limit]).min(limit);
@@ -345,7 +351,7 @@ mod tests {
 
     #[test]
     fn raw_irq_drain_has_a_fixed_per_interrupt_budget() {
-        let source_bytes = RAW_RX_CAPACITY + 64;
+        let source_bytes = RAW_RX_IRQ_BUDGET + 64;
         let (mut producer, _consumer) = crate::serial::spsc::channel(source_bytes);
         let runtime = RawInputRuntime {
             available: RawSpinLock::new(None),
@@ -366,7 +372,7 @@ mod tests {
             count
         });
 
-        assert_eq!(drained, RAW_RX_CAPACITY);
+        assert_eq!(drained, RAW_RX_IRQ_BUDGET);
         assert_eq!(remaining, 64);
     }
 }

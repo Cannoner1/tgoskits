@@ -612,6 +612,41 @@ pub struct CacheIo {
     resident_resize: Option<Arc<ResidentResize>>,
 }
 
+enum WriteInput<'a, R> {
+    Reader(R),
+    Slice(&'a [u8]),
+}
+
+enum WriteChunk<'a> {
+    Staged(&'a mut PageCache, usize),
+    Slice(&'a [u8]),
+}
+
+impl WriteChunk<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Staged(_, len) => *len,
+            Self::Slice(bytes) => bytes.len(),
+        }
+    }
+
+    fn copy_to(self, dst: &mut [u8]) {
+        match self {
+            Self::Staged(page, len) => dst.copy_from_slice(&page.data()[..len]),
+            Self::Slice(bytes) => dst.copy_from_slice(bytes),
+        }
+    }
+}
+
+impl<R: Read + IoBuf> WriteInput<'_, R> {
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Reader(reader) => reader.remaining(),
+            Self::Slice(bytes) => bytes.len(),
+        }
+    }
+}
+
 struct ResidentResize {
     charged: AtomicU64,
     account: alloc::boxed::Box<dyn Fn(u64, u64) -> VfsResult<()> + Send + Sync>,
@@ -1237,17 +1272,17 @@ impl CacheIo {
 
     fn write_at_locked(
         &self,
-        mut buf: impl Read + IoBuf,
+        mut input: WriteInput<'_, impl Read + IoBuf>,
         offset: u64,
         update: &mut update::CacheUpdateGuard<'_>,
     ) -> VfsResult<usize> {
         self.shared.ensure_writeback_owner_active()?;
         // An empty request cannot extend the file.
-        if buf.is_empty() {
+        if input.remaining() == 0 {
             return Ok(0);
         }
         let file = &self.file;
-        let end = offset.saturating_add(buf.remaining() as u64);
+        let end = offset.saturating_add(input.remaining() as u64);
         let old_len = self.shared.len();
         if end > old_len {
             update.without_io(|| -> VfsResult<()> {
@@ -1271,18 +1306,34 @@ impl CacheIo {
             })?;
         }
 
-        let mut scratch = PageCache::new()?;
+        let mut scratch = match &input {
+            WriteInput::Reader(_) => Some(PageCache::new()?),
+            WriteInput::Slice(_) => None,
+        };
         let mut written = 0;
         let mut current = offset;
-        while current < end && buf.remaining() > 0 {
+        while current < end && input.remaining() > 0 {
             let pn = (current / PAGE_SIZE as u64) as u32;
             let page_start = pn as u64 * PAGE_SIZE as u64;
             let page_offset = (current - page_start) as usize;
-            let chunk_len =
-                ((PAGE_SIZE - page_offset).min(buf.remaining())).min((end - current) as usize);
-            let n = buf
-                .read(&mut scratch.data()[..chunk_len])
-                .map_err(crate::io_error_to_vfs_error)?;
+            let chunk_len = (PAGE_SIZE - page_offset)
+                .min(input.remaining())
+                .min((end - current) as usize);
+            let chunk = match &mut input {
+                WriteInput::Slice(bytes) => {
+                    let (chunk, rest) = bytes.split_at(chunk_len);
+                    *bytes = rest;
+                    WriteChunk::Slice(chunk)
+                }
+                WriteInput::Reader(reader) => {
+                    let page = scratch.as_mut().ok_or(VfsError::BadState)?;
+                    let n = reader
+                        .read(&mut page.data()[..chunk_len])
+                        .map_err(crate::io_error_to_vfs_error)?;
+                    WriteChunk::Staged(page, n)
+                }
+            };
+            let n = chunk.len();
             if n == 0 {
                 break;
             }
@@ -1290,7 +1341,7 @@ impl CacheIo {
 
             let read_backing = page_start < old_len && !(page_offset == 0 && n == PAGE_SIZE);
             self.with_page_or_insert(file, pn, read_backing, |page, _| {
-                page.data()[page_offset..page_offset + n].copy_from_slice(&scratch.data()[..n]);
+                chunk.copy_to(&mut page.data()[page_offset..page_offset + n]);
                 if !self.in_memory() {
                     page.mark_dirty();
                 }
@@ -1318,11 +1369,29 @@ impl CacheIo {
         offset: u64,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<usize> {
+        self.write_input_with_completion(WriteInput::Reader(buf), offset, complete)
+    }
+
+    pub(crate) fn write_slice_with_completion(
+        &self,
+        bytes: &[u8],
+        offset: u64,
+        complete: impl FnOnce(usize) -> VfsResult<()>,
+    ) -> VfsResult<usize> {
+        self.write_input_with_completion(WriteInput::<&[u8]>::Slice(bytes), offset, complete)
+    }
+
+    fn write_input_with_completion(
+        &self,
+        input: WriteInput<'_, impl Read + IoBuf>,
+        offset: u64,
+        complete: impl FnOnce(usize) -> VfsResult<()>,
+    ) -> VfsResult<usize> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let written = {
             let _layout = self.shared.mapping_layout_lock.lock();
             let mut update = self.shared.lock_for_update();
-            self.write_at_locked(buf, offset, &mut update)
+            self.write_at_locked(input, offset, &mut update)
         }?;
         complete(written)?;
         Ok(written)
@@ -1339,12 +1408,28 @@ impl CacheIo {
         buf: impl Read + IoBuf,
         complete: impl FnOnce(usize) -> VfsResult<()>,
     ) -> VfsResult<(usize, u64)> {
+        self.append_input_with_completion(WriteInput::Reader(buf), complete)
+    }
+
+    pub(crate) fn append_slice_with_completion(
+        &self,
+        bytes: &[u8],
+        complete: impl FnOnce(usize) -> VfsResult<()>,
+    ) -> VfsResult<(usize, u64)> {
+        self.append_input_with_completion(WriteInput::<&[u8]>::Slice(bytes), complete)
+    }
+
+    fn append_input_with_completion(
+        &self,
+        input: WriteInput<'_, impl Read + IoBuf>,
+        complete: impl FnOnce(usize) -> VfsResult<()>,
+    ) -> VfsResult<(usize, u64)> {
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let (written, end) = {
             let _layout = self.shared.mapping_layout_lock.lock();
             let mut update = self.shared.lock_for_update();
             let len = self.shared.len();
-            self.write_at_locked(buf, len, &mut update)
+            self.write_at_locked(input, len, &mut update)
                 .map(|written| (written, len + written as u64))
         }?;
         complete(written)?;

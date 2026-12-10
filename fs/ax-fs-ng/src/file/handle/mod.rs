@@ -1,7 +1,10 @@
 use alloc::sync::Arc;
 #[cfg(test)]
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::{
+    io::BorrowedBuf,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
@@ -148,9 +151,19 @@ impl File {
         self.access(FileFlags::READ)?.read_at(dst, offset)
     }
 
+    pub(crate) fn read_slice_at(&self, dst: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let mut buf = BorrowedBuf::from(dst);
+        self.access(FileFlags::READ)?
+            .read_buf_at(buf.unfilled(), offset)
+    }
+
     /// Writes a number of bytes starting from a given offset.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         self.access(FileFlags::WRITE)?.write_at(src, offset)
+    }
+
+    pub(crate) fn write_slice_at(&self, src: &[u8], offset: u64) -> VfsResult<usize> {
+        self.access(FileFlags::WRITE)?.write_slice_at(src, offset)
     }
 
     /// Truncates or extends the file to `len` bytes.
@@ -197,47 +210,61 @@ impl File {
 
     /// Reads data from the current position, advancing the cursor.
     pub fn read(&self, dst: impl Write + IoBufMut) -> ax_io::Result<usize> {
+        self.read_with(|offset| self.read_at(dst, offset))
+            .map_err(vfs_error_to_io_error)
+    }
+
+    pub(crate) fn read_slice(&self, dst: &mut [u8]) -> VfsResult<usize> {
+        self.read_with(|offset| self.read_slice_at(dst, offset))
+    }
+
+    fn read_with(&self, read_at: impl FnOnce(u64) -> VfsResult<usize>) -> VfsResult<usize> {
         self.access_flags.fetch_or(1, Ordering::AcqRel);
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
-            self.read_at(dst, *pos)
-                .map_err(vfs_error_to_io_error)
-                .inspect(|n| {
-                    *pos += *n as u64;
-                })
+            read_at(*pos).inspect(|n| *pos += *n as u64)
         } else {
-            self.read_at(dst, 0).map_err(vfs_error_to_io_error)
+            read_at(0)
         }
     }
 
     /// Writes data at the current position (or appends), advancing the cursor.
     pub fn write(&self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
+        self.write_with(src, FileBackend::write_at, FileBackend::append)
+            .map_err(vfs_error_to_io_error)
+    }
+
+    pub(crate) fn write_slice(&self, src: &[u8]) -> VfsResult<usize> {
+        self.write_with(src, FileBackend::write_slice_at, FileBackend::append_slice)
+    }
+
+    fn write_with<S>(
+        &self,
+        src: S,
+        write_at: impl FnOnce(&FileBackend, S, u64) -> VfsResult<usize>,
+        append: impl FnOnce(&FileBackend, S) -> VfsResult<(usize, u64)>,
+    ) -> VfsResult<usize> {
         self.access_flags.fetch_or(3, Ordering::AcqRel);
         // WRITE bit is mandatory for any write path, regardless of whether
         // APPEND is set. Otherwise O_RDONLY|O_APPEND fd would silently
         // succeed writes (since access(APPEND) only checks the APPEND bit).
         // Fixes bug-open-rdonly-append-promotes-rw (the part inside axfs).
-        self.access(FileFlags::WRITE)
-            .map_err(vfs_error_to_io_error)?;
+        let backend = self.access(FileFlags::WRITE)?;
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
             if !self.location().node_type().is_device()
                 && let Ok(f) = self.access(FileFlags::APPEND)
             {
-                let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
+                let (written, new_size) = append(f, src)?;
                 if written != 0 {
                     *pos = new_size;
                 }
                 Ok(written)
             } else {
-                self.write_at(src, *pos)
-                    .map_err(vfs_error_to_io_error)
-                    .inspect(|n| {
-                        *pos += *n as u64;
-                    })
+                write_at(backend, src, *pos).inspect(|n| *pos += *n as u64)
             }
         } else {
-            self.write_at(src, 0).map_err(vfs_error_to_io_error)
+            write_at(backend, src, 0)
         }
     }
 

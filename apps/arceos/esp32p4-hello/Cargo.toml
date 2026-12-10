@@ -13,6 +13,7 @@ test = false
 
 [features]
 esp32p4 = ["dep:ax-std", "ax-std/esp32p4"]
+smp = ["ax-std/smp"]
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
 ax-std = { workspace = true, optional = true }

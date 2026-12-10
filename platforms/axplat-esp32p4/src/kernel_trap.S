@@ -89,8 +89,14 @@ __axplat_trap_vector:
     /* Release CLIC MIL before Rust can switch stacks. Return to the local
      * trampoline with MIE still clear (MPIE=0), then use the saved trap
      * state for the final return to the interrupted code. */
+    lw      t0, MCAUSE_OFF(sp)
+    bgez    t0, .Ldispatch
     lla     t0, .Ldispatch
     csrw    mepc, t0
+    /* CLIC only restores MIL for an interrupt mret (bit 31 set).
+     * This synthetic return uses MPP=M, MPIE=0, MPIL=0. */
+    li      t0, 0xb0000000
+    csrw    mcause, t0
     li      t0, 0x80
     csrc    mstatus, t0
     mret

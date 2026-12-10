@@ -7,7 +7,7 @@ pub(super) const ESP32P4: ArceosPreset = ArceosPreset {
     common: CommonPreset::new(
         &boards::ESP32P4,
         CommonDefaults {
-            log: LogLevel::Warn,
+            log: LogLevel::Info,
             max_cpu_num: Some(1),
             runtime: RuntimeOptions {
                 task_stack_size: Some(8 * 1024),
@@ -31,10 +31,16 @@ pub(super) const ESP32P4: ArceosPreset = ArceosPreset {
 
 pub(super) static ESP32P4_SHELL: ArceosPreset = ArceosPreset {
     name: "esp32p4-shell",
-    common: ESP32P4
-        .common
-        .with_feature_sets(&[&["esp32p4-shell"]])
-        .with_env(&[("AX_ARCH", "riscv32"), ("AX_PLATFORM", "esp32p4")]),
+    common: CommonPreset {
+        defaults: CommonDefaults {
+            max_cpu_num: Some(2),
+            ..ESP32P4.common.defaults
+        },
+        ..ESP32P4
+            .common
+            .with_feature_sets(&[&["esp32p4-shell"]])
+            .with_env(&[("AX_ARCH", "riscv32"), ("AX_PLATFORM", "esp32p4")])
+    },
     package: "arceos-shell",
     no_default_features: true,
     ..ESP32P4

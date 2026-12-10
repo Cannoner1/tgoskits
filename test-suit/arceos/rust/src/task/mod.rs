@@ -30,6 +30,8 @@ pub mod scheduler_irq_window;
 pub mod scheduler_tick_pause;
 #[cfg(feature = "task-sleep")]
 pub mod sleep;
+#[cfg(feature = "task-smp-bench")]
+pub mod smp_bench;
 #[cfg(feature = "task-stack-guard-page")]
 pub mod stack_guard_page;
 #[cfg(feature = "task-tls")]

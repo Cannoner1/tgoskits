@@ -3,6 +3,7 @@ schema_version = 3
 # Default startup order. Every named batch must appear exactly once.
 run_order = [
     "general",
+    "task-smp-bench",
     "task-nohz-full",
     "task-scheduler-tick-pause",
     "task-cpu-lifecycle",
@@ -185,6 +186,15 @@ category = "task"
 id = "task-yield"
 name = "task yield scheduling"
 entry = "crate::task::yield_now::run"
+category = "task"
+
+# The benchmark models a two-core guest; general also contains tests needing three or more CPUs.
+[batches.task-smp-bench]
+
+[[batches.task-smp-bench.tests]]
+id = "task-smp-bench"
+name = "prime counting on one and two CPUs"
+entry = "crate::task::smp_bench::run"
 category = "task"
 
 [batches.task-nohz-full]

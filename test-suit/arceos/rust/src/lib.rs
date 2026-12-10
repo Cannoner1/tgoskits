@@ -96,6 +96,7 @@ pub mod nvme;
         feature = "task-scheduler-irq-window",
         feature = "task-scheduler-tick-pause",
         feature = "task-sleep",
+        feature = "task-smp-bench",
         feature = "task-stack-guard-page",
         feature = "task-tls",
         feature = "task-wait-queue",
