@@ -336,6 +336,7 @@ impl<'a> CsiCamera<'a> {
 
         // Power MIPI D-PHY LDO_VO3 at 2500 mV (idempotent when DSI is already running).
         periph.enable_ldo_vo3(2500);
+        crate::uart::boot_trace(b"CSI: ldo\r\n");
 
         // Enable CSI Host, CSI Bridge, GDMA, and ISP clocks; pulse module resets.
         let clkrst = periph.window(regs::HP_SYS_CLKRST_BASE, regs::HP_SYS_CLKRST_SIZE);
@@ -368,12 +369,15 @@ impl<'a> CsiCamera<'a> {
             | regs::HP_SYS_CLKRST_RST_EN_ISP;
         clkrst.write::<u32>(regs::HP_SYS_CLKRST_HP_RST_EN0_OFFSET, rst | csi_isp_rst);
         clkrst.write::<u32>(regs::HP_SYS_CLKRST_HP_RST_EN0_OFFSET, rst & !csi_isp_rst);
+        crate::uart::boot_trace(b"CSI: clocks\r\n");
 
         // Configure CSI D-PHY + Host.
         Self::init_csi_host_and_phy(periph, cfg.data_lanes, hs_freq_sel);
+        crate::uart::boot_trace(b"CSI: phy\r\n");
 
         // Configure CSI Bridge (before enabling it).
         Self::init_csi_bridge(periph, cfg);
+        crate::uart::boot_trace(b"CSI: bridge\r\n");
 
         // RAW10 in, either RGB565, one Bayer byte per pixel, or packed RAW10 out.
         let camera = Self {
@@ -387,8 +391,10 @@ impl<'a> CsiCamera<'a> {
             camera.stop();
             return Err(error);
         }
+        crate::uart::boot_trace(b"CSI: isp\r\n");
         // Ensure DW-GDMA is enabled without resetting CH1, and configure CH2.
         Self::init_dw_gdma_ch2(periph, cfg.tuning);
+        crate::uart::boot_trace(b"CSI: gdma\r\n");
         Ok(camera)
     }
 
@@ -587,6 +593,7 @@ impl<'a> CsiCamera<'a> {
 
         let brg = self.periph.window(regs::CSI_BRG_BASE, regs::CSI_BRG_SIZE);
         brg.write::<u32>(regs::CSI_BRG_CSI_EN_OFFSET, 1); // CSI_BRG_EN
+        crate::uart::boot_trace(b"CSI: started\r\n");
         Ok(())
     }
 

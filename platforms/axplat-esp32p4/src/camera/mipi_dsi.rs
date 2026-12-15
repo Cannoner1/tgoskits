@@ -687,7 +687,6 @@ impl Peripherals {
         // 1. Power MIPI D-PHY via internal LDO_VO3 (2.5V).
         self.enable_ldo_vo3(cfg.ldo_vo3_mv);
         delay_ms(5);
-
         // Keep backlight off during panel init to avoid visual glitches.
         self.gpio_configure_output(cfg.backlight_gpio, false);
 
@@ -730,6 +729,7 @@ impl Peripherals {
             | regs::HP_SYS_CLKRST_MIPI_DSI_DPHY_CFG_CLK_EN
             | regs::HP_SYS_CLKRST_MIPI_DSI_DPHY_PLL_REFCLK_EN;
         clkrst.write::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL03_OFFSET, p03);
+        crate::uart::boot_trace(b"DSI: clocks\r\n");
 
         // 3. Initialize DSI Host + D-PHY and lock D-PHY PLL.
         let host = self.window(regs::DSI_HOST_BASE, regs::DSI_HOST_SIZE);
@@ -791,6 +791,7 @@ impl Peripherals {
         if !stopped {
             return Err(DsiError::PhyLanesStopTimeout);
         }
+        crate::uart::boot_trace(b"DSI: phy ready\r\n");
 
         // 4. Configure DSI Host for LP command mode.
         host.write::<u32>(regs::DSI_HOST_MODE_CFG_OFFSET, 1); // Command mode
@@ -831,6 +832,7 @@ impl Peripherals {
         delay_ms(100);
         self.gpio_set_level(cfg.lcd_rst_gpio, true);
         delay_ms(120);
+        crate::uart::boot_trace(b"DSI: panel reset\r\n");
 
         for cmd in cfg.init_cmds {
             if let Err(error) = self.dsi_write_dcs(0, cmd.cmd, cmd.params) {
@@ -856,6 +858,7 @@ impl Peripherals {
                 *slot = Some(value);
             }
         }
+        crate::uart::boot_trace(b"DSI: panel cmds\r\n");
 
         // 6. Enable DPI clock (`PLL_F240M`, sel=1) and configure DSI Host + Bridge video timing.
         let p03 = (clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL03_OFFSET)
@@ -930,6 +933,7 @@ impl Peripherals {
         brg.write::<u32>(regs::DSI_BRG_RAW_BUF_ALMOST_EMPTY_THRD_OFFSET, 1024 - 256);
         brg.write::<u32>(regs::DSI_BRG_EN_OFFSET, 1);
         brg.write::<u32>(regs::DSI_BRG_DPI_CONFIG_UPDATE_OFFSET, 1);
+        crate::uart::boot_trace(b"DSI: video cfg\r\n");
 
         // 7. Configure DW-GDMA scanout while leaving the channel disabled.
         let clk0 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_SOC_CLK_CTRL0_OFFSET);
@@ -1003,6 +1007,7 @@ impl Peripherals {
         fence(Ordering::SeqCst);
 
         gdma.write::<u32>(regs::DW_GDMA_CH1_INTSTATUS_ENABLE0_OFFSET, u32::MAX);
+        crate::uart::boot_trace(b"DSI: gdma cfg\r\n");
         Ok(probe)
     }
 

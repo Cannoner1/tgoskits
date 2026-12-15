@@ -260,30 +260,38 @@ impl Preview {
         let mut session = Self::prepare_panel()?; //获取PSRAM地址，初始化ST7102,配置DMA CH1.
         session.mode = mode;
         let base = session.base;
+        crate::uart::boot_trace(b"camera: sync buffers\r\n");
         for addr in [base, base + FRAME] {
             sync(addr, mode.frame_bytes(), true)?; //清理采集缓冲区CACHE
         }
+        crate::uart::boot_trace(b"camera: xclk\r\n");
         HW.configure_camera_xclk(XCLK, Some(clock));
         session.xclk = true;
         HW.systimer_delay_ms(5);
+        crate::uart::boot_trace(b"camera: sensor\r\n");
         let bus = LpI2cMaster::init(&HW, 9, 10).map_err(|e| Error::Sensor(e.into()))?;
         // 复位摄像头，读取芯片ID 写入初始化寄存器表
         Gc4023::init(&HW, &bus, RESET, mode.window()).map_err(Error::Sensor)?;
+        crate::uart::boot_trace(b"camera: sensor ready\r\n");
 
         let bus = session.bus.insert(bus);
         // 初始化CSI ,ISP,DMA ch2
+        crate::uart::boot_trace(b"camera: csi init\r\n");
         let csi = CsiCamera::init(
             &HW,
             &CsiCameraConfig::gc4023(mode, burst, clock).with_tuning(tuning),
         )
         .map_err(Error::Capture)?;
+        crate::uart::boot_trace(b"camera: csi ready\r\n");
         session
             .capture
             .insert(csi)
             .start(base)
             .map_err(Error::Capture)?;
+        crate::uart::boot_trace(b"camera: capture started\r\n");
         // 发送数据
         Gc4023::set_stream(bus, true).map_err(Error::Sensor)?;
+        crate::uart::boot_trace(b"camera: stream on\r\n");
         session.last_frame = clic::counter();
         Ok(session)
     }
@@ -308,12 +316,14 @@ impl Preview {
             probe: PanelProbe::default(),
         };
         let fb = base + FRAME * 2;
+        crate::uart::boot_trace(b"DSI: init\r\n");
         // SAFETY: The aligned RGB565 surface is contiguous and reserved for
         // scanout for the bank's lifetime, including shutdown and error paths.
         session.probe = unsafe {
             HW.init_mipi_dsi_panel(&PANEL, fb as u32, &|ms| HW.systimer_delay_ms(ms))
         }
         .map_err(Error::Panel)?;
+        crate::uart::boot_trace(b"DSI: ready\r\n");
         session.panel = true;
         Ok(session)
     }

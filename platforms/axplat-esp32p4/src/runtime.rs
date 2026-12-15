@@ -470,6 +470,36 @@ extern "C" fn trap_handler(frame: &TrapFrame) {
     if frame.mcause >> 31 != 0 && local_irq_supported(vector) {
         ax_cpu::trap::dispatch_irq(vector, frame.origin(), Some(frame.interrupted_context()));
     } else {
+        crate::clock::trace_hex(
+            b"trap cache",
+            crate::read_reg(0x3ff1_0098),
+            crate::read_reg(0x3ff1_009c),
+            crate::read_reg(0x3ff1_0004),
+        );
+        crate::clock::trace_hex(
+            b"trap fail",
+            crate::read_reg(0x3ff1_0234),
+            crate::read_reg(0x3ff1_0168),
+            crate::read_reg(0x3ff1_0394),
+        );
+        crate::clock::trace_hex(
+            b"trap clk",
+            crate::read_reg(0x500e_6030),
+            crate::read_reg(0x5011_1040),
+            crate::read_reg(0x500e_6004),
+        );
+        crate::clock::trace_hex(
+            b"trap bus",
+            crate::read_reg(0x500e_6008),
+            crate::read_reg(0x500e_600c),
+            crate::read_reg(0x5011_5028),
+        );
+        crate::clock::trace_hex(
+            b"trap ldo",
+            crate::read_reg(0x5011_51c0),
+            crate::read_reg(0x5011_51c4),
+            crate::read_reg(0x5011_51d0),
+        );
         panic!(
             "P4 trap: cause={:#x} pc={:#x} mtval={:#x}",
             frame.mcause,

@@ -2,8 +2,11 @@ use core::time::Duration;
 use std::{
     os::arceos::modules::{
         ax_hal::platform::{
-            camera::{CaptureBurst, CaptureMode, Error, Preview, SensorClock, probe_sensor},
-            camera_clock_info, init_ramfs_psram,
+            camera::{
+                CaptureBurst, CaptureMode, Error, Preview, SensorClock, Tuning, dmatest as gdma_dmatest,
+                probe_sensor,
+            },
+            camera_clock_info, boost_cpu_clock, init_ramfs_psram,
         },
         ax_runtime::{console::TaskConsoleInput, serial::RxItem},
     },
@@ -182,6 +185,122 @@ fn show(input: &TaskConsoleInput, mode: CaptureMode, clock: SensorClock) -> Resu
     }
 }
 
+/// Try several CSI bridge / DW-GDMA handshake settings in one run and report
+/// how far the capture DMA got with each. A variant whose `dst` keeps growing
+/// past the first few bursts is the one the hardware actually wants.
+pub fn sweep(input: &TaskConsoleInput) {
+    const BASE: Tuning = Tuning::DEFAULT;
+    let variants: [(&str, Tuning); 7] = [
+        ("idf baseline, full reconfig per arm", BASE),
+        ("ct1 ioc bit26 set", Tuning { ct1_ioc: true, ..BASE }),
+        ("no status fetch addr", Tuning { status_fetch: false, ..BASE }),
+        ("dma as flow controller", Tuning { dma_flow_ctrl: true, ..BASE }),
+        ("bridge clk always on", Tuning { bridge_clk_on: true, ..BASE }),
+        (
+            "bridge burst 128 + msize 128",
+            Tuning {
+                bridge_burst_len: 128,
+                gdma_msize: 6,
+                ..BASE
+            },
+        ),
+        (
+            "bridge burst 64 + msize 64",
+            Tuning {
+                bridge_burst_len: 64,
+                gdma_msize: 5,
+                ..BASE
+            },
+        ),
+    ];
+    for (name, tuning) in variants {
+        if quit_requested(input) {
+            break;
+        }
+        println!("camera: === {name}");
+        let preview = match Preview::start_tuned(CaptureMode::Full, SensorClock::Native, tuning) {
+            Ok(preview) => preview,
+            Err(error) => {
+                println!("camera: start failed: {error:#x?}");
+                continue;
+            }
+        };
+        for step in 1..=3u32 {
+            thread::sleep(Duration::from_millis(200));
+            let status = preview.capture_status();
+            println!(
+                "camera: t={:>4}ms brg={:#06x} fifo={:>4}/{:<4} dst={:#x} dma={:#06x} \
+                 isp={:#010x} ch={:#x}",
+                step * 200,
+                status.bridge,
+                status.fifo_depth,
+                status.bridge_afull,
+                status.dst_delta,
+                status.dma,
+                status.isp,
+                status.channels
+            );
+        }
+        drop(preview);
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Sample the running pipeline every 100 ms without consuming frames. The
+/// bridge interrupts are cleared after each sample, so a bit that keeps coming
+/// back means the bridge is still failing instead of having stalled once.
+pub fn trace(input: &TaskConsoleInput) {
+    println!("camera: live trace of GC4023 1920x1080 RGB565, press q to stop");
+    let preview = match Preview::start_with_clock(CaptureMode::Full, SensorClock::Native) {
+        Ok(preview) => preview,
+        Err(error) => {
+            println!("camera: {error:#x?}");
+            return;
+        }
+    };
+    println!("camera: {:#x?}", preview.capture_dump());
+    for tick in 0..40u32 {
+        if quit_requested(input) {
+            break;
+        }
+        let status = preview.capture_status();
+        println!(
+            "camera: t={:>4}ms brg={:#06x} fifo={:>4}/{:<4} dst={:#x} dma={:#06x} beats={} \
+             dfifo={} isp={:#010x} host={:#x} crc={:#x}/{:#x} ch={:#x}",
+            tick * 100,
+            status.bridge,
+            status.fifo_depth,
+            status.bridge_afull,
+            status.dst_delta,
+            status.dma,
+            status.beats,
+            status.dma_fifo,
+            status.isp,
+            status.host,
+            status.frame_crc,
+            status.payload_crc,
+            status.channels
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    println!("camera: {:#x?}", preview.capture_dump());
+    match preview.capture_head() {
+        Ok(head) => {
+            print!("camera: head");
+            for byte in head.chunks(16) {
+                print!("\n  ");
+                for b in byte {
+                    print!("{b:02x} ");
+                }
+            }
+            println!();
+        }
+        Err(error) => {
+            println!("camera: head read failed: {error:#x?}");
+        }
+    }
+}
+
 /// Bypass the ISP so the CSI host feeds the CSI bridge directly. This isolates
 /// the bridge and DW-GDMA pair from the ISP hand-off.
 pub fn raw(input: &TaskConsoleInput) {
@@ -193,6 +312,39 @@ pub fn raw(input: &TaskConsoleInput) {
         Err(error) => {
             println!("camera: {error:#x?}");
         }
+    }
+}
+
+/// Copy 4 KiB inside PSRAM with DW-GDMA CH2 alone to check the DMA memory
+/// write path independent of CSI, ISP and the panel.
+pub fn dmatest() {
+    println!("camera: standalone GDMA CH2 PSRAM copy (resets DMA, scanout stops)");
+    match gdma_dmatest() {
+        Ok(reports) => {
+            for (index, report) in reports.iter().enumerate() {
+                println!("camera: case {index} {report:#x?}");
+            }
+        }
+        Err(error) => {
+            println!("camera: {error:#x?}");
+        }
+    }
+}
+
+/// Raise the HP bus from ROM XTAL 40 MHz to CPLL 400 MHz (MEM/AXI 200 MHz),
+/// then rerun the safe GDMA PSRAM copy cases to see if the write wedge clears.
+pub fn boost() {
+    let (cpu, source, mem, sys, apb) = camera_clock_info();
+    println!(
+        "camera: before CPU ~{cpu} MHz, root={source} (0=XTAL 1=CPLL), MEM /{mem}, SYS /{sys}, APB /{apb}"
+    );
+    let ok = boost_cpu_clock();
+    let (cpu, source, mem, sys, apb) = camera_clock_info();
+    println!(
+        "camera: boost={ok} CPU ~{cpu} MHz, root={source} (0=XTAL 1=CPLL), MEM /{mem}, SYS /{sys}, APB /{apb}"
+    );
+    if ok {
+        dmatest();
     }
 }
 

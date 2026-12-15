@@ -27,6 +27,47 @@ const I2C_ANA_MST_WR_CNTL: u32 = 1 << 24;
 const I2C_ANA_MST_DATA_SHIFT: u32 = 16;
 const I2C_ANA_MST_ADDR_SHIFT: u32 = 8;
 const MPLL_BLOCK: u8 = 0x63;
+const DIG_REG_BLOCK: u8 = 0x6d;
+const BIAS_BLOCK: u8 = 0x6a;
+const DIG_REG_SELECT: u32 = 1 << 10;
+const BIAS_SELECT: u32 = 1 << 12;
+const CPU_PLL_SELECT: u32 = 1 << 11;
+const MPLL_SELECT: u32 = 1 << 9;
+
+const PMU_BASE: usize = 0x5011_5000;
+const PMU_DIG_POWER: usize = PMU_BASE + 0x00;
+const PMU_ICG_HP_FUNC: usize = PMU_BASE + 0x04;
+const PMU_ICG_HP_APB: usize = PMU_BASE + 0x08;
+const PMU_HP_SYS_CNTL: usize = PMU_BASE + 0x10;
+const PMU_HP_CK_POWER: usize = PMU_BASE + 0x14;
+const PMU_HP_BIAS: usize = PMU_BASE + 0x18;
+const PMU_HP_BACKUP: usize = PMU_BASE + 0x1c;
+const PMU_HP_BACKUP_CLK: usize = PMU_BASE + 0x20;
+const PMU_HP_SYSCLK: usize = PMU_BASE + 0x24;
+const PMU_HP_REG0: usize = PMU_BASE + 0x28;
+const PMU_HP_REG1: usize = PMU_BASE + 0x2c;
+const PMU_HP_XTAL: usize = PMU_BASE + 0x30;
+const PMU_IMM_HP_CK_POWER: usize = PMU_BASE + 0xcc;
+const PMU_POWER_DCDC_SWITCH: usize = PMU_BASE + 0x10c;
+const PMU_RF_PWC: usize = PMU_BASE + 0x15c;
+const PMU_DCM_CTRL: usize = PMU_BASE + 0x204;
+const LP_SYS_SYS_CTRL: usize = 0x5011_0008;
+const EFUSE_MAC_SYS2: usize = 0x5012_d04c;
+
+fn delay_us(us: u32) {
+    let start = crate::clic::counter();
+    let ticks = u64::from(us) * 16;
+    while crate::clic::counter().wrapping_sub(start) < ticks {
+        core::hint::spin_loop();
+    }
+}
+
+fn chip_revision() -> u32 {
+    let raw = read_reg(EFUSE_MAC_SYS2);
+    let minor = raw & 0xf;
+    let major = (((raw >> 23) & 1) << 2) | ((raw >> 4) & 3);
+    major * 100 + minor
+}
 
 fn analog_access<T>(select: u32, operation: impl FnOnce() -> T) -> T {
     let gate = LPPERI_BASE + LPPERI_CLK_EN_OFFSET;
@@ -67,6 +108,96 @@ fn regi2c_transaction(block: u8, addr: u8, value: Option<u8>) -> Option<u8> {
         u32::from(block) | (u32::from(addr) << I2C_ANA_MST_ADDR_SHIFT) | write,
     );
     ready().then(|| (read_reg(CTRL) >> I2C_ANA_MST_DATA_SHIFT) as u8)
+}
+
+fn regi2c_write_mask(
+    select: u32,
+    block: u8,
+    addr: u8,
+    msb: u8,
+    lsb: u8,
+    value: u8,
+) -> bool {
+    analog_access(select, || {
+        let Some(old) = regi2c_transaction(block, addr, None) else {
+            return false;
+        };
+        let width = msb - lsb + 1;
+        let mask = if width >= 8 {
+            0xffu8
+        } else {
+            ((1u16 << width) - 1) as u8
+        };
+        let merged = (old & !(mask << lsb)) | ((value & mask) << lsb);
+        regi2c_transaction(block, addr, Some(merged)).is_some()
+    })
+}
+
+/// Reproduce ESP-IDF's pmu_init() and rtc_clk_init() power path that the ROM
+/// handoff never ran: active PMU defaults, LDO trims, regulator bias and the
+/// switch of the HP core supply to the internal DCDC buck. Without the buck
+/// at its 1.25 V setting the CPU locks up as soon as HP_ROOT switches to CPLL.
+fn prepare_power() -> bool {
+    write_reg(PMU_DIG_POWER, 0);
+    write_reg(PMU_ICG_HP_FUNC, 0xffff_ffff);
+    write_reg(PMU_ICG_HP_APB, 0xffff_ffff);
+    write_reg(PMU_HP_SYS_CNTL, 0);
+    write_reg(PMU_HP_CK_POWER, 0x7f80_0000);
+    write_reg(PMU_HP_SYSCLK, 1 << 27);
+    write_reg(PMU_HP_BIAS, (27 << 18) | (1 << 23) | (1 << 25));
+    let reg0 = read_reg(PMU_HP_REG0);
+    write_reg(
+        PMU_HP_REG0,
+        (reg0 & !((1 << 16) | (1 << 17) | (0xf << 23))) | (1 << 14),
+    );
+    write_reg(PMU_HP_REG1, read_reg(PMU_HP_REG1) & !(0x3f << 26));
+    write_reg(PMU_HP_XTAL, read_reg(PMU_HP_XTAL) | (1 << 31));
+    write_reg(PMU_HP_BACKUP, 0x0100_00a0);
+    write_reg(PMU_HP_BACKUP_CLK, 0xffff_ffff);
+
+    // rtc_clk_init: DIG/BIAS analog trims, HP regulator powered with default dbias.
+    if !regi2c_write_mask(DIG_REG_SELECT, DIG_REG_BLOCK, 10, 1, 0, 3)
+        || !regi2c_write_mask(DIG_REG_SELECT, DIG_REG_BLOCK, 13, 3, 2, 0)
+        || !regi2c_write_mask(BIAS_SELECT, BIAS_BLOCK, 4, 3, 0, 0)
+    {
+        return false;
+    }
+    let reg0 = read_reg(PMU_HP_REG0);
+    write_reg(
+        PMU_HP_REG0,
+        (reg0 & !(0x1f << 27)) | (24 << 27) | (1 << 18),
+    );
+    let pvt = (read_reg(PMU_HP_REG0) >> 9) & 0x1f;
+    let dcm_vset = if pvt > 27 { pvt } else { 27 };
+    let bias = read_reg(PMU_HP_BIAS);
+    write_reg(PMU_HP_BIAS, (bias & !(0x1f << 18)) | (dcm_vset << 18));
+
+    let rev = chip_revision();
+    if rev > 301 {
+        write_reg(PMU_DCM_CTRL, read_reg(PMU_DCM_CTRL) | (1 << 11));
+    }
+    write_reg(PMU_DCM_CTRL, (read_reg(PMU_DCM_CTRL) & !(1 << 7)) | 1);
+    write_reg(PMU_POWER_DCDC_SWITCH, read_reg(PMU_POWER_DCDC_SWITCH) & !3);
+    write_reg(PMU_HP_REG0, read_reg(PMU_HP_REG0) | (1 << 14));
+    delay_us(1000);
+    if rev > 301 {
+        let sys = read_reg(LP_SYS_SYS_CTRL);
+        write_reg(LP_SYS_SYS_CTRL, (sys & !(0xff << 21)) | (0xef << 21));
+        write_reg(PMU_DCM_CTRL, read_reg(PMU_DCM_CTRL) & !(1 << 11));
+        delay_us(10);
+    }
+    write_reg(PMU_HP_REG0, read_reg(PMU_HP_REG0) & !(1 << 18));
+
+    if rev >= 300 {
+        write_reg(PMU_RF_PWC, read_reg(PMU_RF_PWC) | (1 << 24));
+        if !regi2c_write_mask(BIAS_SELECT, BIAS_BLOCK, 0, 7, 4, 12)
+            || !regi2c_write_mask(BIAS_SELECT, BIAS_BLOCK, 1, 3, 0, 12)
+            || !regi2c_write_mask(MPLL_SELECT, MPLL_BLOCK, 1, 1, 0, 3)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 // ESP-IDF v5.5, esp_rom_regi2c_esp32p4.c and ESP32-P4 clk_tree_ll.h.
@@ -116,7 +247,7 @@ pub(super) fn prepare_psram_bus() -> bool {
     true
 }
 
-fn trace_hex(label: &[u8], a: u32, b: u32, c: u32) {
+pub(super) fn trace_hex(label: &[u8], a: u32, b: u32, c: u32) {
     let mut line = [0u8; 48];
     let mut n = 0;
     for &byte in label {
@@ -179,10 +310,28 @@ unsafe fn switch_to_cpll_400() -> bool {
             }
         }};
     }
+    const CACHE_MAP_L1_DCACHE: u32 = 1 << 4;
+    const CACHE_WRITEBACK_ALL: usize = 0x4fc0_0414;
+    const CACHE_SUSPEND_L2: usize = 0x4fc0_0508;
+    const CACHE_RESUME_L2: usize = 0x4fc0_050c;
 
     let old_status: usize;
-    core::arch::asm!("csrrci {}, mstatus, 8", out(reg) old_status, options(nostack));
+    unsafe {
+        core::arch::asm!("csrrci {}, mstatus, 8", out(reg) old_status, options(nostack));
+    }
     mark!(b'A');
+    // ESP-IDF esp_clk_cpu_freq_set_config_isolated: flush L1 and suspend the
+    // external-memory L2 cache while HP_ROOT is switched. Everything below runs
+    // from internal SRAM with no flash/PSRAM data accesses until L2 is resumed.
+    // SAFETY: ROM cache functions preserve their arguments and return values;
+    // no Rust ownership is involved. L2 resumes before this function returns.
+    let writeback_all: extern "C" fn(u32) -> i32 =
+        unsafe { core::mem::transmute(CACHE_WRITEBACK_ALL) };
+    let suspend_l2: extern "C" fn() -> u32 = unsafe { core::mem::transmute(CACHE_SUSPEND_L2) };
+    let resume_l2: extern "C" fn(u32) = unsafe { core::mem::transmute(CACHE_RESUME_L2) };
+    let _ = writeback_all(CACHE_MAP_L1_DCACHE);
+    let l2_autoload = suspend_l2();
+    mark!(b'S');
     let apb = rr!(ROOT2);
     ww!(ROOT2, (apb & !APB_DIV) | (1 << 16));
     bus_update!();
@@ -200,21 +349,19 @@ unsafe fn switch_to_cpll_400() -> bool {
     bus_update!();
     mark!(b'E');
     let ctrl = rr!(HP_CLK_CTRL);
-    ww!(HP_CLK_CTRL, (ctrl & !3) | 4 | 2);
-    mark!(b'H');
-    let ctrl = rr!(HP_CLK_CTRL);
-    ww!(HP_CLK_CTRL, (ctrl & !3) | 4);
-    mark!(b'I');
-    let ctrl = rr!(HP_CLK_CTRL);
     ww!(HP_CLK_CTRL, (ctrl & !3) | 4 | (1 << 26) | 1);
     mark!(b'F');
     // SAFETY: ets_update_cpu_frequency is an ESP32-P4 ROM function that only
     // updates the ROM delay tick rate; no Rust ownership is involved.
-    let set_ticks: extern "C" fn(u32) = core::mem::transmute(0x4fc0_0044usize);
+    let set_ticks: extern "C" fn(u32) = unsafe { core::mem::transmute(0x4fc0_0044usize) };
     set_ticks(400);
     mark!(b'G');
+    resume_l2(l2_autoload);
+    mark!(b'R');
     if old_status & 8 != 0 {
-        core::arch::asm!("csrsi mstatus, 8", options(nostack));
+        unsafe {
+            core::arch::asm!("csrsi mstatus, 8", options(nostack));
+        }
     }
     true
 }
@@ -223,16 +370,6 @@ unsafe fn switch_to_cpll_400() -> bool {
 /// profile used by ESP-IDF: CPU 400, MEM/AXI 200, SYS 200, APB 100.
 /// Returns false and keeps the XTAL clock if calibration fails.
 pub fn boost_cpu_clock() -> bool {
-    const PMU_BASE: usize = 0x5011_5000;
-    const PMU_HP_ACTIVE_HP_CK_POWER: usize = PMU_BASE + 0x14;
-    const PMU_HP_ACTIVE_BIAS: usize = PMU_BASE + 0x18;
-    const PMU_HP_ACTIVE_SYSCLK: usize = PMU_BASE + 0x24;
-    const PMU_IMM_HP_CK_POWER: usize = PMU_BASE + 0xcc;
-    const PMU_HP_CK_POWER_DEFAULT: u32 = (0xf << 23) | (0xf << 27);
-    const BIAS_DCM_VSET: u32 = 27 << 18;
-    const BIAS_DCM_MODE: u32 = 1 << 23;
-    const BIAS_XPD: u32 = 1 << 25;
-    const SYSCLK_ICG_EN: u32 = 1 << 27;
     const CPLL_XPD_BITS: u32 = (1 << 27) | (1 << 23);
     const CPLL_ICG_BIT: u32 = 1 << 17;
     const ANA_CONF_CPU_PLL_SEL: u32 = 1 << 11;
@@ -250,32 +387,24 @@ pub fn boost_cpu_clock() -> bool {
         crate::uart::boot_trace(b"CPU clock: not on XTAL\r\n");
         return false;
     }
+    let rev = chip_revision();
     trace_hex(
-        b"CPU clock: pmu",
-        read_reg(PMU_HP_ACTIVE_HP_CK_POWER),
-        read_reg(PMU_HP_ACTIVE_BIAS),
-        read_reg(PMU_HP_ACTIVE_SYSCLK),
+        b"CPU clock: rev/reg",
+        rev,
+        read_reg(PMU_HP_REG0),
+        read_reg(PMU_DCM_CTRL),
     );
-    // ESP-IDF pmu_init() HP_ACTIVE defaults: the ROM handoff never runs it,
-    // leaving PLL power, analog bias and the PMU system clock off.
-    write_reg(PMU_HP_ACTIVE_HP_CK_POWER, PMU_HP_CK_POWER_DEFAULT);
-    let bias = read_reg(PMU_HP_ACTIVE_BIAS);
-    write_reg(
-        PMU_HP_ACTIVE_BIAS,
-        (bias & !((0x1f << 18) | (3 << 23) | BIAS_XPD))
-            | BIAS_DCM_VSET
-            | BIAS_DCM_MODE
-            | BIAS_XPD,
-    );
-    write_reg(
-        PMU_HP_ACTIVE_SYSCLK,
-        read_reg(PMU_HP_ACTIVE_SYSCLK) | SYSCLK_ICG_EN,
-    );
+    // ESP-IDF pmu_init() + rtc_clk_init(): the ROM handoff never configures
+    // Vcore/DCDC or the analog trims, and 400 MHz collapses without them.
+    if !prepare_power() {
+        crate::uart::boot_trace(b"CPU clock: power setup failed\r\n");
+        return false;
+    }
     trace_hex(
-        b"CPU clock: pmu+",
-        read_reg(PMU_HP_ACTIVE_HP_CK_POWER),
-        read_reg(PMU_HP_ACTIVE_BIAS),
-        read_reg(PMU_HP_ACTIVE_SYSCLK),
+        b"CPU clock: powered",
+        read_reg(PMU_HP_REG0),
+        read_reg(PMU_DCM_CTRL),
+        read_reg(PMU_POWER_DCDC_SWITCH),
     );
     crate::uart::boot_trace(b"CPU clock: power CPLL\r\n");
     write_reg(
@@ -291,20 +420,23 @@ pub fn boost_cpu_clock() -> bool {
     }
     trace_hex(
         b"CPU clock: pwr",
-        read_reg(0x5011_5014),
+        read_reg(PMU_HP_CK_POWER),
         read_reg(PMU_IMM_HP_CK_POWER),
         read_reg(HP_CLK_CTRL),
     );
 
-    let (calibrated, pll_ctrl, ref_read, div_read, dcur_read) =
+    let (calibrated, pll_ctrl, ref_read, div_read, dcur_read, cal_before, cal_after, cal_spins) =
         analog_access(ANA_CONF_CPU_PLL_SEL, || {
             let ctrl = read_reg(ANA_PLL_CTRL0);
             write_reg(ANA_PLL_CTRL0, ctrl & !CPU_PLL_CAL_STOP);
+            let after_clear = read_reg(ANA_PLL_CTRL0);
             let wrote = regi2c_transaction(I2C_CPU_PLL, 2, Some(CPLL_REF_DIV)).is_some()
                 && regi2c_transaction(I2C_CPU_PLL, 3, Some(CPLL_DIV_7_0)).is_some()
                 && regi2c_transaction(I2C_CPU_PLL, 6, Some(CPLL_DCUR)).is_some();
             let mut done = false;
-            for _ in 0..1_000_000 {
+            let mut spins = 0u32;
+            for i in 0..1_000_000u32 {
+                spins = i;
                 if read_reg(ANA_PLL_CTRL0) & CPU_PLL_CAL_END != 0 {
                     done = true;
                     break;
@@ -326,11 +458,15 @@ pub fn boost_cpu_clock() -> bool {
                 u32::from(ref_read),
                 u32::from(div_read),
                 u32::from(dcur_read),
+                ctrl,
+                after_clear,
+                spins,
             )
         });
     crate::uart::boot_trace(b"CPU clock: cpll ctrl/ref/div\r\n");
     trace_hex(b"CPU clock:  ", pll_ctrl, ref_read, div_read);
     trace_hex(b"CPU clock: dcur", dcur_read, 0, 0);
+    trace_hex(b"CPU clock: cal", cal_before, cal_after, cal_spins);
     if !calibrated {
         crate::uart::boot_trace(b"CPU clock: CPLL calibration failed\r\n");
         return false;
