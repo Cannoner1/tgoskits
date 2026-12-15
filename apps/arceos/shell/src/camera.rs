@@ -135,3 +135,29 @@ fn show(input: &TaskConsoleInput, mode: CaptureMode, clock: SensorClock) -> Resu
         }
     }
 }
+
+/// Drive the panel from the DSI Host pattern generator. No PSRAM, bridge or
+/// DMA is involved, so bars here mean the video path itself is healthy.
+pub fn vpg(input: &TaskConsoleInput) {
+    match Preview::show_vpg() {
+        Ok(session) => {
+            println!("camera: DSI host pattern bars, bridge and DMA bypassed, press q to stop");
+            println!("camera: {:#x?}", session.panel_status());
+            loop {
+                let mut item = [RxItem::default()];
+                match input.read(&mut item) {
+                    Ok(1) if is_quit(&item[0]) => break,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        println!("camera: UART0 input failed: {error:?}");
+                        break;
+                    }
+                }
+            }
+            println!("camera: {:#x?}", session.panel_status());
+        }
+        Err(error) => {
+            println!("camera: {error:#x?}");
+        }
+    }
+}

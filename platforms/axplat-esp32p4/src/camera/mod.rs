@@ -25,6 +25,7 @@ mod regs;
 mod scale;
 
 pub use mipi_csi::{CaptureBurst, CaptureMode, SensorClock};
+pub use mipi_dsi::PanelProbe;
 
 // Keep the RAMFS partition and LCD address stable across retries.
 const FRAME: usize = CaptureMode::Full.frame_bytes();
@@ -140,14 +141,40 @@ impl Error {
 pub struct PanelStatus {
     /// First byte of the reserved RGB565 display surface.
     pub framebuffer: usize,
+    /// DCS registers the panel answered during bring-up.
+    pub probe: PanelProbe,
     /// DSI bridge raw interrupts, including underrun and vertical sync.
     pub bridge: u32,
+    /// DSI bridge interrupt status after masking.
+    pub bridge_status: u32,
+    /// Words currently held in the DSI bridge raw buffer.
+    pub depth: u32,
+    /// Bridge pixel type register, `raw_type` in bits 0-3 and `dpi_type` in 7-10.
+    pub pixel_type: u32,
+    /// Bridge per-frame 64-bit word count and its reload bits.
+    pub raw_num: u32,
+    /// Bridge DPI misc config, `dpi_en` in bit 0.
+    pub misc: u32,
+    /// Pixel value the bridge substitutes whenever its FIFO underruns.
+    pub underrun_data: u32,
     /// Whether channel 1 is still scanning out the framebuffer.
     pub enabled: bool,
     /// Live channel 1 source address.
     pub source: u32,
+    /// Size of the last completed CH1 block in 64-bit transfers.
+    pub beats: u32,
+    /// Data left in the CH1 FIFO.
+    pub fifo: u32,
     /// Channel 1 interrupt status, sampled without clearing it.
     pub dma: u32,
+    /// DSI Host D-PHY status, PLL lock in bit 0 and lane stop states above.
+    pub host_phy: u32,
+    /// DSI Host interrupt status 0.
+    pub host_int0: u32,
+    /// DSI Host interrupt status 1.
+    pub host_int1: u32,
+    /// First four framebuffer pixels read back through the PSRAM cache.
+    pub pixels: [u16; 4],
 }
 
 /// Exclusive preview session. Dropping it also unwinds partial startup.
@@ -161,6 +188,7 @@ pub struct Preview {
     active: usize,
     mode: CaptureMode,
     last_frame: u64,
+    probe: PanelProbe,
 }
 
 impl Preview {
@@ -231,12 +259,15 @@ impl Preview {
             active: 0,
             mode: CaptureMode::Full,
             last_frame: 0,
+            probe: PanelProbe::default(),
         };
         let fb = base + FRAME * 2;
         // SAFETY: The aligned RGB565 surface is contiguous and reserved for
         // scanout for the bank's lifetime, including shutdown and error paths.
-        unsafe { HW.init_mipi_dsi_panel(&PANEL, fb as u32, &|ms| HW.systimer_delay_ms(ms)) }
-            .map_err(Error::Panel)?;
+        session.probe = unsafe {
+            HW.init_mipi_dsi_panel(&PANEL, fb as u32, &|ms| HW.systimer_delay_ms(ms))
+        }
+        .map_err(Error::Panel)?;
         session.panel = true;
         Ok(session)
     }
@@ -260,16 +291,50 @@ impl Preview {
         Ok(session)
     }
 
+    /// Drive the panel from the DSI Host pattern generator. This bypasses the
+    /// bridge, GDMA and PSRAM, so color bars here isolate the video path.
+    pub fn show_vpg() -> Result<Self, Error> {
+        let session = Self::prepare_panel()?;
+        HW.start_dsi_vpg(&PANEL);
+        Ok(session)
+    }
+
     /// Sample the display before teardown disables CH1 and video output.
     pub fn panel_status(&self) -> PanelStatus {
         let dma = HW.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
         let bridge = HW.window(regs::DSI_BRG_BASE, regs::DSI_BRG_SIZE);
+        let host = HW.window(regs::DSI_HOST_BASE, regs::DSI_HOST_SIZE);
+        let framebuffer = self.base + 2 * FRAME;
+        // SAFETY: The surface stays reserved for the whole session, and the
+        // read only covers the first cache line the CPU wrote earlier.
+        let pixels = unsafe {
+            let fb = core::ptr::with_exposed_provenance::<u16>(framebuffer);
+            [
+                fb.read_volatile(),
+                fb.add(1).read_volatile(),
+                fb.add(2).read_volatile(),
+                fb.add(3).read_volatile(),
+            ]
+        };
         PanelStatus {
-            framebuffer: self.base + 2 * FRAME,
+            framebuffer,
+            probe: self.probe,
             bridge: bridge.read::<u32>(regs::DSI_BRG_INT_RAW_OFFSET),
+            bridge_status: bridge.read::<u32>(regs::DSI_BRG_INT_ST_OFFSET),
+            depth: bridge.read::<u32>(regs::DSI_BRG_FIFO_FLOW_STATUS_OFFSET) & 0x3fff,
+            pixel_type: bridge.read::<u32>(regs::DSI_BRG_PIXEL_TYPE_OFFSET),
+            raw_num: bridge.read::<u32>(regs::DSI_BRG_RAW_NUM_CFG_OFFSET),
+            misc: bridge.read::<u32>(regs::DSI_BRG_DPI_MISC_CONFIG_OFFSET),
+            underrun_data: bridge.read::<u32>(regs::DSI_BRG_DPI_RSV_DPI_DATA_OFFSET),
             enabled: dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET) & regs::DW_GDMA_CHEN0_CH1_EN != 0,
             source: dma.read::<u32>(regs::DW_GDMA_CH1_SAR0_OFFSET),
+            beats: dma.read::<u32>(regs::DW_GDMA_CH1_STATUS0_OFFSET) & 0x3f_ffff,
+            fifo: dma.read::<u32>(regs::DW_GDMA_CH1_STATUS1_OFFSET) & 0x7fff,
             dma: dma.read::<u32>(regs::DW_GDMA_CH1_INTSTATUS0_OFFSET),
+            host_phy: host.read::<u32>(regs::DSI_HOST_PHY_STATUS_OFFSET),
+            host_int0: host.read::<u32>(regs::DSI_HOST_INT_ST0_OFFSET),
+            host_int1: host.read::<u32>(regs::DSI_HOST_INT_ST1_OFFSET),
+            pixels,
         }
     }
 

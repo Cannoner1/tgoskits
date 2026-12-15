@@ -64,6 +64,8 @@ pub enum DsiWait {
     Header,
     Payload,
     Drain,
+    /// The panel answered and the read payload FIFO holds data.
+    Read,
 }
 
 impl DsiWait {
@@ -73,8 +75,23 @@ impl DsiWait {
             Self::Payload => status & (1 << 3) == 0,
             // GEN_CMD_EMPTY and GEN_PLD_W_EMPTY. Ignore the read FIFO.
             Self::Drain => status & 0x0f == 0x05,
+            Self::Read => status & (1 << 4) == 0,
         }
     }
+}
+
+/// Single-byte DCS registers read back from the panel after its init table.
+/// `None` means the panel never answered that read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PanelProbe {
+    /// DCS `0x0A` power mode. Bit 4 is "display on", bit 3 is "sleep out".
+    pub power_mode: Option<u8>,
+    /// DCS `0x0C` pixel format. `0x55` is RGB565, `0x66` is RGB666, `0x77` RGB888.
+    pub pixel_format: Option<u8>,
+    /// DCS `0x0D` display mode. Bit 7 is "display on", bit 3 is "sleep out".
+    pub display_mode: Option<u8>,
+    /// DCS `0x0E` signal mode.
+    pub signal_mode: Option<u8>,
 }
 
 /// ST7102 480x854 vendor init sequence (from DOIT ESPP4-A `setup_device.c`).
@@ -592,9 +609,65 @@ impl Peripherals {
         self.wait_dsi_queue(cmd, DsiWait::Drain)
     }
 
+    /// Reads one DCS register in LP mode. The host only performs the bus
+    /// turnaround while `ack_rqst_en` is set, so it is enabled just for the
+    /// read and a finite BTA timeout lets a silent panel release the host.
+    pub fn dsi_read_dcs(&self, vc: u8, cmd: u8) -> Result<u8, DsiError> {
+        let host = self.window(regs::DSI_HOST_BASE, regs::DSI_HOST_SIZE);
+        let timeout = self.timeout_error(cmd, DsiWait::Read, &host);
+        host.write::<u32>(regs::DSI_HOST_BTA_TO_CNT_OFFSET, 0x7fff);
+        host.write::<u32>(regs::DSI_HOST_LP_RD_TO_CNT_OFFSET, 0x7fff);
+        // `max_rd_pkt_size = 1` byte, every transfer still in LP mode.
+        host.write::<u32>(regs::DSI_HOST_CMD_MODE_CFG_OFFSET, 0x010f_7f02 | (1 << 24));
+
+        let result = self.dsi_read_dcs_inner(&host, vc, cmd, timeout);
+
+        host.write::<u32>(regs::DSI_HOST_CMD_MODE_CFG_OFFSET, 0x010f_7f00);
+        host.write::<u32>(regs::DSI_HOST_BTA_TO_CNT_OFFSET, 0);
+        host.write::<u32>(regs::DSI_HOST_LP_RD_TO_CNT_OFFSET, 0);
+        result
+    }
+
+    fn dsi_read_dcs_inner(
+        &self,
+        host: &mmio_api::MmioRaw,
+        vc: u8,
+        cmd: u8,
+        timeout: DsiError,
+    ) -> Result<u8, DsiError> {
+        self.wait_dsi_queue(cmd, DsiWait::Drain)?;
+        // DCS Read, no parameters (`0x06`).
+        let hdr = ((cmd as u32) << 8) | (((vc as u32) & 0x3) << 6) | 0x06;
+        host.write::<u32>(regs::DSI_HOST_GEN_HDR_OFFSET, hdr);
+
+        let start = crate::clic::counter();
+        loop {
+            if DsiWait::Read.ready(host.read::<u32>(regs::DSI_HOST_CMD_PKT_STATUS_OFFSET)) {
+                break;
+            }
+            if crate::clic::counter().wrapping_sub(start) & ((1u64 << 52) - 1) >= 20 * 16_000 {
+                return Err(timeout);
+            }
+            core::hint::spin_loop();
+        }
+        Ok(host.read::<u32>(regs::DSI_HOST_GEN_PLD_DATA_OFFSET) as u8)
+    }
+
+    fn timeout_error(&self, cmd: u8, stage: DsiWait, host: &mmio_api::MmioRaw) -> DsiError {
+        DsiError::CommandFifoTimeout {
+            cmd,
+            stage,
+            status: host.read::<u32>(regs::DSI_HOST_CMD_PKT_STATUS_OFFSET),
+            phy: host.read::<u32>(regs::DSI_HOST_PHY_STATUS_OFFSET),
+            int0: host.read::<u32>(regs::DSI_HOST_INT_ST0_OFFSET),
+            int1: host.read::<u32>(regs::DSI_HOST_INT_ST1_OFFSET),
+        }
+    }
+
     /// Powers up `LDO_VO3`, initializes MIPI-DSI Host + D-PHY, resets the panel,
-    /// transmits its DCS init table, and configures continuous RGB565 DPI
-    /// scanout. The channel stays disabled until the first frame is ready.
+    /// transmits its DCS init table, reads the panel back, and configures
+    /// continuous RGB565 DPI scanout. The channel stays disabled until the
+    /// first frame is ready.
     ///
     /// # Safety
     /// `fb_phys_addr` must point to a live, contiguous `width * height * 2` byte
@@ -604,7 +677,7 @@ impl Peripherals {
         cfg: &DsiPanelConfig,
         fb_phys_addr: u32,
         delay_ms: &dyn Fn(u32),
-    ) -> Result<(), DsiError> {
+    ) -> Result<PanelProbe, DsiError> {
         if cfg.data_lanes == 0 || cfg.data_lanes > 2 {
             return Err(DsiError::InvalidConfig);
         }
@@ -684,6 +757,9 @@ impl Peripherals {
 
         // Program D-PHY PLL via test interface.
         self.dsi_phy_write_reg(0x44, pll.hs_freq_sel << 1);
+        // Enable the 1~1.5 Gbps analog circuitry. Without it the lanes only
+        // carry LP traffic and video mode stays dark.
+        self.dsi_phy_write_reg(0x22, 0x80);
         self.dsi_phy_write_reg(0x19, 0x30);
         self.dsi_phy_write_reg(0x17, pll.pll_n - 1);
         self.dsi_phy_write_reg(0x18, ((pll.pll_m - 1) & 0x1f) as u8);
@@ -766,6 +842,21 @@ impl Peripherals {
             delay_ms(u32::from(cmd.delay_ms).max(1));
         }
 
+        // Read the panel back while the host is still in command mode. A panel
+        // that never accepted the table above stays asleep and shows nothing,
+        // and the host alone cannot tell that apart from a healthy one.
+        let mut probe = PanelProbe::default();
+        for (cmd, slot) in [
+            (0x0a, &mut probe.power_mode),
+            (0x0c, &mut probe.pixel_format),
+            (0x0d, &mut probe.display_mode),
+            (0x0e, &mut probe.signal_mode),
+        ] {
+            if let Ok(value) = self.dsi_read_dcs(0, cmd) {
+                *slot = Some(value);
+            }
+        }
+
         // 6. Enable DPI clock (`PLL_F240M`, sel=1) and configure DSI Host + Bridge video timing.
         let p03 = (clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL03_OFFSET)
             & !(regs::HP_SYS_CLKRST_MIPI_DSI_DPICLK_SRC_SEL_MASK
@@ -801,9 +892,15 @@ impl Peripherals {
             (1u32 << 31) | total_64b_words,
         );
         brg.write::<u32>(regs::DSI_BRG_DPI_MISC_CONFIG_OFFSET, cfg.width << 4);
-        // Input RGB565 (`raw_type=2`, `data_in_type=0`), Output RGB565 (`dpi_type=2`, `dpi_config=0`),
-        // and preserve `raw_num_total_auto_reload` (`BIT(28)`) for continuous multi-frame scanout.
-        brg.write::<u32>(regs::DSI_BRG_PIXEL_TYPE_OFFSET, (1 << 28) | 2 | (2 << 7));
+        // Input RGB565 (`raw_type=2`, `data_in_type=0`), Output RGB565 (`dpi_type=2`, `dpi_config=0`).
+        brg.write::<u32>(regs::DSI_BRG_PIXEL_TYPE_OFFSET, 2 | (2 << 7));
+        // `raw_num_total_auto_reload` lives in DMA_BLOCK_INTERVAL, not PIXEL_TYPE.
+        // It must stay set so the bridge counts a fresh frame after each VSYNC.
+        let block_interval = brg.read::<u32>(regs::DSI_BRG_DMA_BLOCK_INTERVAL_OFFSET);
+        brg.write::<u32>(
+            regs::DSI_BRG_DMA_BLOCK_INTERVAL_OFFSET,
+            block_interval | regs::DSI_BRG_RAW_NUM_TOTAL_AUTO_RELOAD,
+        );
         let vtotal =
             cfg.vsync_pulse_width + cfg.vsync_back_porch + cfg.height + cfg.vsync_front_porch;
         let brg_htotal = cfg.hsync_pulse_width + cfg.hsync_back_porch + cfg.width + timing.brg_hfp;
@@ -822,7 +919,13 @@ impl Peripherals {
         );
         // Flow controller = DMA (0), multiblk_num = 1, burst_len = 256, empty_threshold = 768.
         brg.write::<u32>(regs::DSI_BRG_DMA_FLOW_CTRL_OFFSET, 1 << 4);
-        brg.write::<u32>(regs::DSI_BRG_DMA_FRAME_INTERVAL_OFFSET, 0);
+        // Only clear `dma_multiblk_en`. Writing the whole register would also drop
+        // `dma_frame_interval_en` and the slot/interval counters that pace frames.
+        let frame_interval = brg.read::<u32>(regs::DSI_BRG_DMA_FRAME_INTERVAL_OFFSET);
+        brg.write::<u32>(
+            regs::DSI_BRG_DMA_FRAME_INTERVAL_OFFSET,
+            frame_interval & !regs::DSI_BRG_DMA_MULTIBLK_EN,
+        );
         brg.write::<u32>(regs::DSI_BRG_DMA_REQ_CFG_OFFSET, 256);
         brg.write::<u32>(regs::DSI_BRG_RAW_BUF_ALMOST_EMPTY_THRD_OFFSET, 1024 - 256);
         brg.write::<u32>(regs::DSI_BRG_EN_OFFSET, 1);
@@ -864,7 +967,10 @@ impl Peripherals {
             return Err(DsiError::DmaResetTimeout);
         }
 
-        gdma.write::<u32>(regs::DW_GDMA_CFG0_OFFSET, regs::DW_GDMA_CFG0_DMAC_EN);
+        gdma.write::<u32>(
+            regs::DW_GDMA_CFG0_OFFSET,
+            regs::DW_GDMA_CFG0_DMAC_EN | regs::DW_GDMA_CFG0_INT_EN,
+        );
 
         // Channel 1: hardware auto-reload M2P transfer to DSI Bridge (periph 0).
         // `SRC_MULTBLK_TYPE = RELOAD (1)`, `DST_MULTBLK_TYPE = RELOAD (1)` reloads
@@ -897,7 +1003,7 @@ impl Peripherals {
         fence(Ordering::SeqCst);
 
         gdma.write::<u32>(regs::DW_GDMA_CH1_INTSTATUS_ENABLE0_OFFSET, u32::MAX);
-        Ok(())
+        Ok(probe)
     }
 
     pub(super) fn start_dsi_scanout(&self, cfg: &DsiPanelConfig) {
@@ -919,6 +1025,25 @@ impl Peripherals {
 
         // Clear any initial bridge status flags and enable backlight.
         brg.write::<u32>(regs::DSI_BRG_INT_CLR_OFFSET, 0x3);
+        self.gpio_set_level(cfg.backlight_gpio, true);
+    }
+
+    /// Drive the panel from the DSI Host video pattern generator instead of the
+    /// bridge and GDMA. Horizontal color bars prove whether Host, D-PHY and the
+    /// panel video timing work at all, independently of PSRAM and DMA.
+    pub(super) fn start_dsi_vpg(&self, cfg: &DsiPanelConfig) {
+        let host = self.window(regs::DSI_HOST_BASE, regs::DSI_HOST_SIZE);
+        let vid = host.read::<u32>(regs::DSI_HOST_VID_MODE_CFG_OFFSET)
+            & !(regs::DSI_HOST_VID_MODE_CFG_VPG_EN
+                | regs::DSI_HOST_VID_MODE_CFG_VPG_MODE
+                | regs::DSI_HOST_VID_MODE_CFG_VPG_ORIENTATION);
+        // `vpg_mode = 0` selects color bars, `vpg_orientation = 1` makes them horizontal.
+        host.write::<u32>(
+            regs::DSI_HOST_VID_MODE_CFG_OFFSET,
+            vid | regs::DSI_HOST_VID_MODE_CFG_VPG_EN | regs::DSI_HOST_VID_MODE_CFG_VPG_ORIENTATION,
+        );
+        host.write::<u32>(regs::DSI_HOST_MODE_CFG_OFFSET, 0); // Video mode
+        host.write::<u32>(regs::DSI_HOST_LPCLK_CTRL_OFFSET, (1 << 1) | 1); // Auto HS clk
         self.gpio_set_level(cfg.backlight_gpio, true);
     }
 }
