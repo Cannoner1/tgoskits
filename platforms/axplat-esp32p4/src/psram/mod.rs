@@ -1,15 +1,12 @@
 //! ESP32-P4 AP-Memory Hex PSRAM clock, timing calibration, and address mapping.
 // Adapted from SlieNce810/tgoskits, commit 5dffefc4d046d1e50ee34415e1c5b9c8dde8efd1,
 // drivers/soc/esp32p4/src/psram.rs (Apache-2.0), for the ROM-direct platform.
-use core::{
-    ptr::{NonNull, without_provenance_mut},
-    sync::atomic::{Ordering, fence},
-};
+use core::ptr::{NonNull, without_provenance_mut};
 
 use ax_lazyinit::OnceLock;
 use mmio_api::MmioRaw;
 
-use crate::{cache, sync::with_irqs_masked};
+use crate::{cache, sync::with_irqs_masked, uart::boot_trace};
 
 mod regs;
 
@@ -31,20 +28,54 @@ impl Peripherals {
 
 static PSRAM: OnceLock<Result<PsramInfo, PsramError>> = OnceLock::new();
 
-/// Initializes and reserves the external bank for the RAMFS data-page provider.
-pub fn init_ramfs_psram() -> Result<PsramInfo, PsramError> {
-    *PSRAM.call_once(|| with_irqs_masked(|| Peripherals.init_psram()))
+fn bank() -> Result<PsramInfo, PsramError> {
+    *PSRAM.call_once(|| with_irqs_masked(|| Peripherals.init_psram(FAST)))
 }
 
-// Start at the conservative operating point from the upstream driver.
-const TIMING: PsramTimingParams = PsramTimingParams {
-    mpll_mhz: 320,
-    target_mhz: 80,
-    rd_dummy_bits: 2 * (10 - 1),
-    rd_reg_dummy_bits: 2 * (5 - 1),
-    wr_dummy_bits: 2 * (5 - 1),
-    rd_latency: 2,
-    wr_latency: 2,
+// Small banks remain fully available to RAMFS and cannot start a preview.
+fn ramfs_size(bytes: usize) -> usize {
+    if bytes > crate::camera::RESERVED {
+        bytes - crate::camera::RESERVED
+    } else {
+        bytes
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn camera_partition_never_overlaps_ramfs() {
+    const MIB: usize = 1024 * 1024;
+    for (capacity, fs) in [(4, 4), (8, 8), (16, 7), (32, 23), (64, 55)] {
+        assert_eq!(ramfs_size(capacity * MIB), fs * MIB);
+    }
+}
+
+/// Return only the page-aligned portion assigned to the RAMFS provider.
+pub fn init_ramfs_psram() -> Result<PsramInfo, PsramError> {
+    let mut info = bank()?;
+    info.size_bytes = ramfs_size(info.size_bytes);
+    Ok(info)
+}
+
+pub(super) fn camera_base() -> Result<Option<usize>, PsramError> {
+    let info = bank()?;
+    let offset = ramfs_size(info.size_bytes);
+    Ok((offset < info.size_bytes).then_some(info.base + offset))
+}
+
+// SlieNce810/tgoskits 5574bb2ff and the ESP-IDF AP-Memory 200 MHz profile.
+// ESP-IDF SPIRAM_USE_8LINE_MODE, for a separate diagnostic image only.
+const X8: bool = option_env!("P4_PSRAM_X8").is_some();
+
+const FAST: PsramTimingParams = PsramTimingParams {
+    mpll_mhz: 400,
+    target_mhz: 200,
+    core_div: 1,
+    rd_dummy_bits: 2 * (14 - 1),
+    rd_reg_dummy_bits: 2 * (7 - 1),
+    wr_dummy_bits: 2 * (7 - 1),
+    rd_latency: 4,
+    wr_latency: 1,
 };
 
 /// Frequency and dummy-cycle parameters for AP-Memory Hex PSRAM.
@@ -52,6 +83,7 @@ const TIMING: PsramTimingParams = PsramTimingParams {
 struct PsramTimingParams {
     pub mpll_mhz: u32,
     pub target_mhz: u32,
+    pub core_div: u32,
     pub rd_dummy_bits: u32,
     pub rd_reg_dummy_bits: u32,
     pub wr_dummy_bits: u32,
@@ -62,12 +94,12 @@ struct PsramTimingParams {
 impl PsramTimingParams {
     /// Returns the `SPIMEM2`/`SPIMEM3` bus clock divider for target speed.
     const fn bus_div(self) -> u32 {
-        self.mpll_mhz / self.target_mhz
+        self.mpll_mhz / self.core_div / self.target_mhz
     }
 
     /// Returns the `SPIMEM2`/`SPIMEM3` bus clock divider for 20 MHz low-speed mode.
     const fn low_speed_div(self) -> u32 {
-        self.mpll_mhz / 20
+        self.mpll_mhz / self.core_div / 20
     }
 
     /// Encodes the analog MPLL divider register (`I2C_MPLL_DIV_REG_ADDR`, `ref_div = 1`).
@@ -83,16 +115,22 @@ impl PsramTimingParams {
 pub struct PsramInfo {
     /// Cached XIP base address (`0x4800_0000`).
     pub base: usize,
-    /// Mapped physical capacity in bytes (16 MiB or 32 MiB on ESPP4-A).
+    /// Size of the returned region in bytes, excluding any reserved preview area.
     pub size_bytes: usize,
     /// Operating clock frequency in MHz.
     pub freq_mhz: u32,
+    /// Divider from the MPLL to the PSRAM controller core.
+    pub core_divider: u32,
     /// Decoded `MR1[4:0]` vendor identifier (`0x0D` for AP-Memory).
     pub vendor_id: u8,
     /// Selected DQS phase index (`0..=3`).
     pub dqs_phase: u8,
     /// Selected `(data_delayline, dqs_delayline)` pair (`0..=15`).
     pub delayline: (u8, u8),
+    /// Mapped MSPI2 read dummy mode selected by the 200 MHz probe.
+    pub variable_dummy: bool,
+    /// Whether the mapped AXI write-splice mode passed verification.
+    pub write_splice: bool,
 }
 
 /// Errors reported during ESP32-P4 PSRAM bring-up.
@@ -100,6 +138,8 @@ pub struct PsramInfo {
 pub enum PsramError {
     /// This first port requires wafer revision v3.1 or newer.
     UnsupportedRevision,
+    /// Updating the ROM's slow XTAL bus dividers failed.
+    BusClockUpdate,
     /// The analog I2C master did not become idle within the poll budget.
     AnalogBusTimeout,
     /// MPLL analog calibration did not complete within the bounded poll budget.
@@ -110,12 +150,46 @@ pub enum PsramError {
     UnsupportedDensity(u8),
     /// The detected chip does not implement the supported AP-Memory protocol.
     UnsupportedVendor(u8),
-    /// No usable DQS timing window was found or the tuned bus failed verification.
-    TimingVerification,
+    /// The 20 MHz training pattern could not be read back.
+    TrainingReference,
+    /// No DQS phase and delay pair passed the 200 MHz read test.
+    DqsNoPassingWindow,
+    /// A trained phase passed reads but failed the 200 MHz write/read test.
+    HighSpeedWriteRead { phase: u8, delayline: (u8, u8) },
     /// The CPU data-cache controller did not complete a PSRAM range operation.
     CacheTimeout,
-    /// Reads through the mapped CPU window did not match the probe pattern.
-    MappingVerification,
+    /// The mapped MSPI2 read disagreed with the MSPI3 training data or a
+    /// cache writeback probe. Report the first mismatch without retuning a live bus.
+    MappingVerification {
+        /// Cached PSRAM address of the mismatching word.
+        addr: usize,
+        /// Expected probe pattern.
+        expected: u32,
+        /// Value reloaded after cache invalidation.
+        actual: u32,
+        /// MSPI2 raw transfer error bits (bit 27 indicates TX underflow).
+        errors: u32,
+        /// AXI FIFO state when the mismatch was detected.
+        axi_status: u32,
+    },
+    /// The controller flagged a fault even though the probe words matched.
+    MappedTransfer {
+        /// Latched MSPI2 transfer error bits.
+        errors: u32,
+        /// MSPI2 AXI FIFO status, sampled without waiting for idle.
+        axi_status: u32,
+    },
+    /// The analog or digital clock registers did not latch the target dividers.
+    ClockReadback {
+        /// Analog MPLL divider, expected 0x99.
+        mpll: u8,
+        /// Clock source, gate and divider field from PERI_CLK_CTRL00.
+        core: u32,
+        /// SPIMEM2 SRAM clock register.
+        mapped: u32,
+        /// SPIMEM3 command clock register.
+        command: u32,
+    },
 }
 
 /// Decodes AP-Memory Hex PSRAM capacity in bytes from `MR2[2:0]`.
@@ -175,15 +249,14 @@ const ROM_SPI_CMD_CONFIG_ADDR: usize = 0x4fc0_0108;
 const ROM_SPI_CMD_START_ADDR: usize = 0x4fc0_010c;
 const ROM_SPI_SET_OP_MODE_ADDR: usize = 0x4fc0_0110;
 
-const I2C_MPLL_BLOCK: u8 = 0x63;
-const I2C_MPLL_IR_CAL_RSTB_REG: u8 = 1;
+const I2C_MPLL_CAP_REG: u8 = 1;
 const I2C_MPLL_DIV_REG: u8 = 2;
 const I2C_MPLL_DHREF_REG: u8 = 3;
 
 const TUNING_TEST_ADDR: u32 = 0x80;
 const TUNING_TEST_WORDS: usize = 32;
 const TUNING_TEST_BYTES: usize = TUNING_TEST_WORDS * 4;
-const TUNING_DELAYLINE_ITERS: u32 = 32;
+const TUNING_DELAYLINE_ITERS: u32 = 100;
 
 const TUNING_REF_WORDS: [u32; TUNING_TEST_WORDS] = [
     0x7f78_6655,
@@ -271,9 +344,9 @@ impl Peripherals {
     /// Initializes ESP32-P4 AP-Memory Hex PSRAM, runs DQS timing tuning, and maps
     /// the entire detected capacity at `0x4800_0000` (and uncached `0x8800_0000`).
     ///
-    /// Must be called once on HP Core 0 during early boot before Core 1 or the
-    /// heap allocator accesses external RAM.
-    fn init_psram(&self) -> Result<PsramInfo, PsramError> {
+    /// Call on HP Core 0 before publishing PSRAM or starting Core 1.
+    /// Never issue command-port transactions or reset MSPI after mapping.
+    fn init_psram(&self, params: PsramTimingParams) -> Result<PsramInfo, PsramError> {
         // v3.0 requires additional AXI workarounds for MSPI-749/751. The ROM
         // launcher supports it for SRAM, but we cannot publish its PSRAM bank.
         let efuse = self.window(regs::EFUSE_BASE, regs::EFUSE_SIZE);
@@ -281,14 +354,28 @@ impl Peripherals {
         if !crate::supported_revision() || revision & regs::EFUSE_WAFER_VERSION_MINOR_MASK == 0 {
             return Err(PsramError::UnsupportedRevision);
         }
-        let params = TIMING;
 
+        boot_trace(if X8 {
+            b"PSRAM: 200 MHz x8\r\n"
+        } else {
+            b"PSRAM: 200 MHz x16\r\n"
+        });
+        if !crate::clock::prepare_psram_bus() {
+            return Err(PsramError::BusClockUpdate);
+        }
+        boot_trace(b"PSRAM: power and MPLL\r\n");
         self.enable_psram_ldo_vo2();
-        self.enable_and_calibrate_mpll(params)?;
-        self.enable_psram_mspi_clocks();
+        let mpll = self.enable_and_calibrate_mpll(params)?;
+        self.enable_psram_mspi_clocks(params.core_div);
         self.configure_psram_pads(2);
-        self.configure_psram_cs_and_dll(params.bus_div());
+        self.set_dqs_phase(0);
+        self.set_delaylines(0, 0);
+        self.set_variable_dummy(false, false);
+        self.configure_psram_cs_and_dll(params.low_speed_div());
 
+        // Identify the chip at the training clock. Keep the 200 MHz mode
+        // register latencies in use throughout reference writes and tuning.
+        boot_trace(b"PSRAM: identify at 20 MHz\r\n");
         self.program_psram_mode_regs(params);
         if !self.probe_psram_connected(params) {
             return Err(PsramError::NotDetected);
@@ -302,24 +389,28 @@ impl Peripherals {
             .ok_or(PsramError::UnsupportedDensity(density_bits))?;
 
         self.configure_spimem2_xip(params);
-        let (dqs_phase, delayline) = self.tune_psram_dqs(params)?;
+        boot_trace(b"PSRAM: DQS training at 200 MHz\r\n");
+        let (phase, delayline) = self.tune_psram_dqs(params)?;
+        self.verify_psram_clock(params, mpll)?;
+        // ESP-IDF esp_psram_impl_enable finishes DQS tuning by enabling
+        // variable dummy on both ports. No ROM SPI commands past this point.
         self.set_variable_dummy(true, true);
-
-        if !self.probe_psram_connected(params) {
-            return Err(PsramError::TimingVerification);
-        }
-
+        boot_trace(b"PSRAM: map and invalidate\r\n");
         self.map_psram_mmu(size_bytes);
-        fence(Ordering::SeqCst);
-        verify_mapping(regs::PSRAM_CACHED_START, size_bytes)?;
+        cache::fence();
+        self.verify_mapped_psram(size_bytes)?;
+        boot_trace(b"PSRAM: mapped read/write OK\r\n");
 
         Ok(PsramInfo {
             base: regs::PSRAM_CACHED_START,
             size_bytes,
             freq_mhz: params.target_mhz,
+            core_divider: params.core_div,
             vendor_id,
-            dqs_phase,
+            dqs_phase: phase,
             delayline,
+            variable_dummy: true,
+            write_splice: true,
         })
     }
 
@@ -363,7 +454,7 @@ impl Peripherals {
         }
     }
 
-    fn enable_and_calibrate_mpll(&self, params: PsramTimingParams) -> Result<(), PsramError> {
+    fn enable_and_calibrate_mpll(&self, params: PsramTimingParams) -> Result<u8, PsramError> {
         let pmu = self.window(regs::PMU_BASE, regs::PMU_SIZE);
         let rf_pwc = pmu.read::<u32>(regs::PMU_RF_PWC_OFFSET);
         pmu.write(regs::PMU_RF_PWC_OFFSET, rf_pwc | regs::PMU_MSPI_PHY_XPD);
@@ -375,105 +466,65 @@ impl Peripherals {
             hp_clk | regs::LP_CLKRST_HP_MPLL_500M_CLK_EN,
         );
 
-        let lpperi = self.window(regs::LPPERI_BASE, regs::LPPERI_SIZE);
-        let prev_clk_en = lpperi.read::<u32>(regs::LPPERI_CLK_EN_OFFSET);
-        lpperi.write(
-            regs::LPPERI_CLK_EN_OFFSET,
-            prev_clk_en | regs::LPPERI_CK_EN_LP_I2CMST,
-        );
-
-        let i2c = self.window(regs::I2C_ANA_MST_BASE, regs::I2C_ANA_MST_SIZE);
-        let clk160m = i2c.read::<u32>(regs::I2C_ANA_MST_CLK160M_OFFSET);
-        i2c.write(
-            regs::I2C_ANA_MST_CLK160M_OFFSET,
-            clk160m | regs::I2C_ANA_MST_CLK_SEL_160M,
-        );
-
+        // ESP-IDF clk_ll_mpll_set_config_v3: precharge at DIV=9 with
+        // external capacitance, then release it and calibrate at DIV=19.
+        // The RSTB pulse used by P4 rev1 does not perform this sequence.
+        let pll = crate::clock::Mpll;
         let clkrst = self.window(regs::HP_SYS_CLKRST_BASE, regs::HP_SYS_CLKRST_SIZE);
-        let ana_pll = clkrst.read::<u32>(regs::HP_SYS_CLKRST_ANA_PLL_CTRL0_OFFSET);
-        clkrst.write(
-            regs::HP_SYS_CLKRST_ANA_PLL_CTRL0_OFFSET,
-            ana_pll & !regs::HP_SYS_CLKRST_MSPI_CAL_STOP,
-        );
-
-        let calibrated = (|| {
-            let dhref = self.regi2c_read_mpll(I2C_MPLL_DHREF_REG)?;
-            self.regi2c_write_mpll(I2C_MPLL_DHREF_REG, dhref | (3 << 4))?;
-            let rstb = self.regi2c_read_mpll(I2C_MPLL_IR_CAL_RSTB_REG)?;
-            self.regi2c_write_mpll(I2C_MPLL_IR_CAL_RSTB_REG, rstb & 0xdf)?;
-            self.regi2c_write_mpll(I2C_MPLL_IR_CAL_RSTB_REG, rstb | (1 << 5))?;
-            self.regi2c_write_mpll(I2C_MPLL_DIV_REG, params.mpll_div_reg())?;
-            for _ in 0..1_000_000 {
-                if clkrst.read::<u32>(regs::HP_SYS_CLKRST_ANA_PLL_CTRL0_OFFSET)
-                    & regs::HP_SYS_CLKRST_MSPI_CAL_END
-                    != 0
+        let ctrl = regs::HP_SYS_CLKRST_ANA_PLL_CTRL0_OFFSET;
+        let stop = regs::HP_SYS_CLKRST_MSPI_CAL_STOP;
+        pll.access(|| {
+            let read = |reg| pll.read(reg).ok_or(PsramError::AnalogBusTimeout);
+            let write = |reg, value| pll.write(reg, value).ok_or(PsramError::AnalogBusTimeout);
+            let cap = read(I2C_MPLL_CAP_REG)? | 3;
+            write(I2C_MPLL_CAP_REG, cap)?;
+            write(I2C_MPLL_CAP_REG, cap | 4)?;
+            write(I2C_MPLL_DIV_REG, (9 << 3) | 1)?;
+            write(I2C_MPLL_DHREF_REG, read(I2C_MPLL_DHREF_REG)? | (3 << 4))?;
+            write(I2C_MPLL_CAP_REG, cap & !4)?;
+            clkrst.write(ctrl, clkrst.read::<u32>(ctrl) & !stop);
+            let result = write(I2C_MPLL_DIV_REG, params.mpll_div_reg()).and_then(|()| {
+                if !(0..1_000_000)
+                    .any(|_| clkrst.read::<u32>(ctrl) & regs::HP_SYS_CLKRST_MSPI_CAL_END != 0)
                 {
-                    return Ok(());
+                    return Err(PsramError::MpllCalibrationTimeout);
                 }
-                core::hint::spin_loop();
-            }
-            Err(PsramError::MpllCalibrationTimeout)
-        })();
-
-        let ana_pll = clkrst.read::<u32>(regs::HP_SYS_CLKRST_ANA_PLL_CTRL0_OFFSET);
-        clkrst.write(
-            regs::HP_SYS_CLKRST_ANA_PLL_CTRL0_OFFSET,
-            ana_pll | regs::HP_SYS_CLKRST_MSPI_CAL_STOP,
-        );
-        lpperi.write(regs::LPPERI_CLK_EN_OFFSET, prev_clk_en);
-
-        calibrated
+                Ok(())
+            });
+            clkrst.write(ctrl, clkrst.read::<u32>(ctrl) | stop);
+            result?;
+            read(I2C_MPLL_DIV_REG)
+        })
     }
 
-    fn regi2c_select_mpll(&self) {
-        let i2c = self.window(regs::I2C_ANA_MST_BASE, regs::I2C_ANA_MST_SIZE);
-        let conf2 =
-            i2c.read::<u32>(regs::I2C_ANA_MST_ANA_CONF2_OFFSET) & !regs::I2C_ANA_MST_ANA_CONF_MASK;
-        i2c.write(
-            regs::I2C_ANA_MST_ANA_CONF2_OFFSET,
-            conf2 | regs::I2C_ANA_MST_MSPI_XTAL_SEL,
-        );
-        let conf1 =
-            i2c.read::<u32>(regs::I2C_ANA_MST_ANA_CONF1_OFFSET) & !regs::I2C_ANA_MST_ANA_CONF_MASK;
-        i2c.write(regs::I2C_ANA_MST_ANA_CONF1_OFFSET, conf1);
-    }
-
-    fn regi2c_read_mpll(&self, reg_addr: u8) -> Result<u8, PsramError> {
-        self.regi2c_select_mpll();
-        let i2c = self.window(regs::I2C_ANA_MST_BASE, regs::I2C_ANA_MST_SIZE);
-        Self::wait_for_analog_bus(&i2c)?;
-        let cmd = u32::from(I2C_MPLL_BLOCK) | (u32::from(reg_addr) << regs::I2C_ANA_MST_ADDR_SHIFT);
-        i2c.write(regs::I2C_ANA_MST_I2C0_CTRL_OFFSET, cmd);
-        Self::wait_for_analog_bus(&i2c)?;
-        Ok(
-            ((i2c.read::<u32>(regs::I2C_ANA_MST_I2C0_CTRL_OFFSET) >> regs::I2C_ANA_MST_DATA_SHIFT)
-                & 0xff) as u8,
-        )
-    }
-
-    fn regi2c_write_mpll(&self, reg_addr: u8, data: u8) -> Result<(), PsramError> {
-        self.regi2c_select_mpll();
-        let i2c = self.window(regs::I2C_ANA_MST_BASE, regs::I2C_ANA_MST_SIZE);
-        Self::wait_for_analog_bus(&i2c)?;
-        let cmd = u32::from(I2C_MPLL_BLOCK)
-            | (u32::from(reg_addr) << regs::I2C_ANA_MST_ADDR_SHIFT)
-            | regs::I2C_ANA_MST_WR_CNTL
-            | (u32::from(data) << regs::I2C_ANA_MST_DATA_SHIFT);
-        i2c.write(regs::I2C_ANA_MST_I2C0_CTRL_OFFSET, cmd);
-        Self::wait_for_analog_bus(&i2c)
-    }
-
-    fn wait_for_analog_bus(i2c: &MmioRaw) -> Result<(), PsramError> {
-        for _ in 0..1_000_000 {
-            if i2c.read::<u32>(regs::I2C_ANA_MST_I2C0_CTRL_OFFSET) & regs::I2C_ANA_MST_BUSY == 0 {
-                return Ok(());
-            }
-            core::hint::spin_loop();
+    fn verify_psram_clock(&self, params: PsramTimingParams, mpll: u8) -> Result<(), PsramError> {
+        let core =
+            crate::read_reg(regs::HP_SYS_CLKRST_BASE + regs::HP_SYS_CLKRST_PERI_CLK_CTRL00_OFFSET)
+                & (regs::HP_SYS_CLKRST_PSRAM_CLK_SRC_SEL_MASK
+                    | regs::HP_SYS_CLKRST_PSRAM_PLL_CLK_EN
+                    | regs::HP_SYS_CLKRST_PSRAM_CORE_CLK_EN
+                    | regs::HP_SYS_CLKRST_PSRAM_CORE_CLK_DIV_NUM_MASK);
+        let mapped = crate::read_reg(regs::PSRAM_MSPI0_BASE + regs::SPIMEM2_SRAM_CLK_OFFSET);
+        let command = crate::read_reg(regs::PSRAM_MSPI1_BASE + regs::SPIMEM3_CLOCK_OFFSET);
+        let expected_core =
+            0xd000 | ((params.core_div - 1) << regs::HP_SYS_CLKRST_PSRAM_CORE_CLK_DIV_NUM_SHIFT);
+        let expected_bus = bus_clock_bits(params.bus_div());
+        if mpll != params.mpll_div_reg()
+            || core != expected_core
+            || mapped & 0x80ff_ffff != expected_bus
+            || command & 0x80ff_ffff != expected_bus
+        {
+            return Err(PsramError::ClockReadback {
+                mpll,
+                core,
+                mapped,
+                command,
+            });
         }
-        Err(PsramError::AnalogBusTimeout)
+        Ok(())
     }
 
-    fn enable_psram_mspi_clocks(&self) {
+    fn enable_psram_mspi_clocks(&self, core_div: u32) {
         let clkrst = self.window(regs::HP_SYS_CLKRST_BASE, regs::HP_SYS_CLKRST_SIZE);
 
         let soc0 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_SOC_CLK_CTRL0_OFFSET);
@@ -485,16 +536,17 @@ impl Peripherals {
         let peri00 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL00_OFFSET);
         clkrst.write(
             regs::HP_SYS_CLKRST_PERI_CLK_CTRL00_OFFSET,
-            peri00 | regs::HP_SYS_CLKRST_PSRAM_PLL_CLK_EN,
+            peri00 | regs::HP_SYS_CLKRST_PSRAM_PLL_CLK_EN | regs::HP_SYS_CLKRST_PSRAM_CORE_CLK_EN,
         );
 
         self.reset_psram_mspi();
 
-        // Select MPLL (1), enable PSRAM core clock, and set core divider to 1 (`0`).
+        // Select MPLL (1), enable PSRAM core clock, and apply the core divider.
         let peri00 = (clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL00_OFFSET)
             & !(regs::HP_SYS_CLKRST_PSRAM_CLK_SRC_SEL_MASK
                 | regs::HP_SYS_CLKRST_PSRAM_CORE_CLK_DIV_NUM_MASK))
             | (1u32 << regs::HP_SYS_CLKRST_PSRAM_CLK_SRC_SEL_SHIFT)
+            | ((core_div - 1) << regs::HP_SYS_CLKRST_PSRAM_CORE_CLK_DIV_NUM_SHIFT)
             | regs::HP_SYS_CLKRST_PSRAM_PLL_CLK_EN
             | regs::HP_SYS_CLKRST_PSRAM_CORE_CLK_EN;
         clkrst.write(regs::HP_SYS_CLKRST_PERI_CLK_CTRL00_OFFSET, peri00);
@@ -590,19 +642,9 @@ impl Peripherals {
     fn set_bus_clock_div(&self, freqdiv: u32) {
         let mspi0 = self.window(regs::PSRAM_MSPI0_BASE, regs::PSRAM_MSPI0_SIZE);
         let mspi1 = self.window(regs::PSRAM_MSPI1_BASE, regs::PSRAM_MSPI1_SIZE);
-        if freqdiv <= 1 {
-            mspi0.write(regs::SPIMEM2_SRAM_CLK_OFFSET, regs::SPIMEM2_SCLK_EQU_SYSCLK);
-            mspi1.write(regs::SPIMEM3_CLOCK_OFFSET, regs::SPIMEM3_CLK_EQU_SYSCLK);
-        } else {
-            let s2_bits = ((freqdiv - 1) << regs::SPIMEM2_SCLKCNT_N_SHIFT)
-                | ((freqdiv / 2 - 1) << regs::SPIMEM2_SCLKCNT_H_SHIFT)
-                | ((freqdiv - 1) << regs::SPIMEM2_SCLKCNT_L_SHIFT);
-            let s3_bits = ((freqdiv - 1) << regs::SPIMEM3_CLKCNT_N_SHIFT)
-                | ((freqdiv / 2 - 1) << regs::SPIMEM3_CLKCNT_H_SHIFT)
-                | ((freqdiv - 1) << regs::SPIMEM3_CLKCNT_L_SHIFT);
-            mspi0.write(regs::SPIMEM2_SRAM_CLK_OFFSET, s2_bits);
-            mspi1.write(regs::SPIMEM3_CLOCK_OFFSET, s3_bits);
-        }
+        let bits = bus_clock_bits(freqdiv);
+        mspi0.write(regs::SPIMEM2_SRAM_CLK_OFFSET, bits);
+        mspi1.write(regs::SPIMEM3_CLOCK_OFFSET, bits);
     }
 
     fn set_variable_dummy(&self, mspi2_en: bool, mspi3_en: bool) {
@@ -636,7 +678,8 @@ impl Peripherals {
         let ac = (mspi0.read::<u32>(regs::SPIMEM2_SMEM_AC_OFFSET)
             & !(regs::SPIMEM2_SMEM_CS_SETUP_TIME_MASK
                 | regs::SPIMEM2_SMEM_CS_HOLD_TIME_MASK
-                | regs::SPIMEM2_SMEM_CS_HOLD_DELAY_MASK))
+                | regs::SPIMEM2_SMEM_CS_HOLD_DELAY_MASK
+                | regs::SPIMEM2_SMEM_ECC_16TO18_BYTE_EN))
             | regs::SPIMEM2_SMEM_CS_SETUP
             | regs::SPIMEM2_SMEM_CS_HOLD
             | (3u32 << regs::SPIMEM2_SMEM_CS_SETUP_TIME_SHIFT)
@@ -647,9 +690,13 @@ impl Peripherals {
 
         // 2048-byte PSRAM page size (`3`).
         let ecc = (mspi0.read::<u32>(regs::SPIMEM2_SMEM_ECC_CTRL_OFFSET)
-            & !regs::SPIMEM2_SMEM_PAGE_SIZE_MASK)
+            & !(regs::SPIMEM2_SMEM_PAGE_SIZE_MASK | regs::SPIMEM2_SMEM_ECC_ADDR_EN))
             | (3u32 << regs::SPIMEM2_SMEM_PAGE_SIZE_SHIFT);
         mspi0.write(regs::SPIMEM2_SMEM_ECC_CTRL_OFFSET, ecc);
+
+        // Match ESP-IDF s_configure_psram_ecc for a non-ECC bank.
+        let attr = regs::SPIMEM2_SMEM_PMS0_ATTR_OFFSET;
+        mspi0.write(attr, mspi0.read::<u32>(attr) & !regs::SPIMEM2_SMEM_PMS0_ECC);
 
         self.set_bus_clock_div(bus_div);
 
@@ -778,8 +825,8 @@ impl Peripherals {
             None,
             Some(&mut mr8[..1]),
         );
-        // MR8: bl[1:0]=3 (2048B), bt[2]=0, rbx[3]=1, x16[6]=1 (Hex mode).
-        mr8[0] = (mr8[0] & !0x4f) | 0x03 | (1 << 3) | (1 << 6);
+        // The device and the controller must agree on the data width.
+        mr8[0] = psram_mr8(mr8[0], X8);
         self.spimem3_cmd(AP_HEX_REG_WRITE, 0x8, 0, Some(&mr8), None);
     }
 
@@ -850,16 +897,14 @@ impl Peripherals {
             | ((params.wr_dummy_bits - 1) << regs::SPIMEM2_SRAM_WDUMMY_SHIFT);
         mspi0.write(regs::SPIMEM2_CACHE_SCTRL_OFFSET, sctrl);
 
-        // Octal command/addr/data + Hex 16-line data + write dummy level control.
+        // Commands and addresses stay octal for either data width.
         let scmd = mspi0.read::<u32>(regs::SPIMEM2_SRAM_CMD_OFFSET)
             | regs::SPIMEM2_SCMD_OCT
             | regs::SPIMEM2_SADDR_OCT
             | regs::SPIMEM2_SDOUT_OCT
             | regs::SPIMEM2_SDIN_OCT
-            | regs::SPIMEM2_SDIN_HEX
-            | regs::SPIMEM2_SDOUT_HEX
             | regs::SPIMEM2_SDUMMY_WOUT;
-        mspi0.write(regs::SPIMEM2_SRAM_CMD_OFFSET, scmd);
+        mspi0.write(regs::SPIMEM2_SRAM_CMD_OFFSET, mapped_width(scmd, X8));
 
         // DDR enabled, variable dummy enabled, no byte swap.
         let ddr = (mspi0.read::<u32>(regs::SPIMEM2_SMEM_DDR_OFFSET)
@@ -874,74 +919,71 @@ impl Peripherals {
             | regs::SPIMEM2_AXI_REQ_EN;
         mspi0.write(regs::SPIMEM2_CACHE_FCTRL_OFFSET, fctrl);
 
-        let ctrl1 = mspi0.read::<u32>(regs::SPIMEM2_CTRL1_OFFSET)
-            | regs::SPIMEM2_AR_SPLICE_EN
-            | regs::SPIMEM2_AW_SPLICE_EN;
+        // Use the reset FAST_WRITE mode with both splice bits as in ESP-IDF.
+        let ctrl1 = mapped_ctrl1(mspi0.read::<u32>(regs::SPIMEM2_CTRL1_OFFSET));
         mspi0.write(regs::SPIMEM2_CTRL1_OFFSET, ctrl1);
     }
 
     fn tune_psram_dqs(&self, params: PsramTimingParams) -> Result<(u8, (u8, u8)), PsramError> {
-        // Prepare 128-byte reference pattern at 20 MHz with cleared tuning regs.
-        self.set_bus_clock_div(params.low_speed_div());
-        self.set_dqs_phase(0);
-        self.set_delaylines(0, 0);
-
+        // The bus is still at 20 MHz with neutral delays and fixed dummy cycles.
         let mut ref_bytes = [0u8; TUNING_TEST_BYTES];
         for (i, &w) in TUNING_REF_WORDS.iter().enumerate() {
             ref_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
         self.psram_write_chunked(TUNING_TEST_ADDR, &ref_bytes, params.wr_dummy_bits);
 
-        // Switch to target speed and disable SPIMEM3 variable dummy during sweep.
-        self.set_variable_dummy(true, false);
+        let mut read_buf = [0u8; TUNING_TEST_BYTES];
+        self.psram_read_chunked(TUNING_TEST_ADDR, &mut read_buf, params.rd_dummy_bits);
+        if read_buf != ref_bytes {
+            return Err(PsramError::TrainingReference);
+        }
+
         self.set_bus_clock_div(params.bus_div());
 
-        // 1. DQS phase sweep (0..4).
-        let mut phase_pass = [0u32; 4];
-        let mut read_buf = [0u8; TUNING_TEST_BYTES];
-        for (phase, slot) in phase_pass.iter_mut().enumerate() {
-            self.set_dqs_phase(phase as u8);
-            read_buf.fill(0);
-            self.psram_read_chunked(TUNING_TEST_ADDR, &mut read_buf, params.rd_dummy_bits);
-            if read_buf == ref_bytes {
-                *slot = 1;
-            }
-        }
-        let (phase_len, phase_end) = find_longest_pass_run(&phase_pass, 1);
-        if phase_len == 0 {
-            return Err(PsramError::TimingVerification);
-        }
-        let best_phase = (phase_end + 1 - phase_len) as u8;
-
-        // 2. Delayline sweep (31 pairs).
-        self.set_dqs_phase(best_phase);
-        let mut dl_pass = [0u32; 31];
-        for (idx, &(data_dl, dqs_dl)) in DELAYLINE_TABLE.iter().enumerate() {
-            self.set_delaylines(data_dl, dqs_dl);
-            let mut ok_count = 0u32;
-            for _ in 0..TUNING_DELAYLINE_ITERS {
-                read_buf.fill(0);
-                self.psram_read_chunked(TUNING_TEST_ADDR, &mut read_buf, params.rd_dummy_bits);
-                if read_buf == ref_bytes {
-                    ok_count += 1;
-                } else {
-                    break;
+        // Use the Slien/ESP-IDF delayline table. Search every DQS phase,
+        // including those that only work with a nonzero delay.
+        let mut best = None;
+        let mut best_len = 0;
+        for phase in 0..4 {
+            self.set_dqs_phase(phase);
+            let mut counts = [0; DELAYLINE_TABLE.len()];
+            for (count, &(data, dqs)) in counts.iter_mut().zip(&DELAYLINE_TABLE) {
+                self.set_delaylines(data, dqs);
+                for _ in 0..TUNING_DELAYLINE_ITERS {
+                    read_buf.fill(0);
+                    self.psram_read_chunked(TUNING_TEST_ADDR, &mut read_buf, params.rd_dummy_bits);
+                    if read_buf != ref_bytes {
+                        break;
+                    }
+                    *count += 1;
                 }
             }
-            dl_pass[idx] = ok_count;
+            let (len, end) = find_longest_pass_run(&counts, TUNING_DELAYLINE_ITERS);
+            if len > best_len {
+                best = Some((phase, DELAYLINE_TABLE[end - (len - 1) / 2]));
+                best_len = len;
+            }
+            if best_len == DELAYLINE_TABLE.len() {
+                break;
+            }
         }
-        let (dl_len, dl_end) = find_longest_pass_run(&dl_pass, TUNING_DELAYLINE_ITERS);
-        let best_dl_idx = if dl_len <= 1 {
-            15 // (0, 0) neutral fallback
-        } else {
-            dl_end - dl_len / 2
-        };
-        let best_dl = DELAYLINE_TABLE[best_dl_idx];
+        let (phase, delayline) = best.ok_or(PsramError::DqsNoPassingWindow)?;
+        self.set_dqs_phase(phase);
+        self.set_delaylines(delayline.0, delayline.1);
 
-        // Apply best phase + delaylines.
-        self.set_dqs_phase(best_phase);
-        self.set_delaylines(best_dl.0, best_dl.1);
-        Ok((best_phase, best_dl))
+        // Use the same fixed-dummy command mode that passed DQS training.
+        // The mapped SPIMEM2 port enables variable dummy independently.
+        // A different pattern verifies writes at 200 MHz as well as reads.
+        for byte in &mut ref_bytes {
+            *byte = !*byte;
+        }
+        self.psram_write_chunked(TUNING_TEST_ADDR, &ref_bytes, params.wr_dummy_bits);
+        read_buf.fill(0);
+        self.psram_read_chunked(TUNING_TEST_ADDR, &mut read_buf, params.rd_dummy_bits);
+        if read_buf != ref_bytes {
+            return Err(PsramError::HighSpeedWriteRead { phase, delayline });
+        }
+        Ok((phase, delayline))
     }
 
     fn psram_write_chunked(&self, mut addr: u32, mut data: &[u8], wr_dummy_bits: u32) {
@@ -974,6 +1016,28 @@ impl Peripherals {
         }
     }
 
+    fn verify_mapped_psram(&self, size: usize) -> Result<(), PsramError> {
+        let base = regs::PSRAM_CACHED_START;
+        if !cache::sync_psram(base, size, false) {
+            return Err(PsramError::CacheTimeout);
+        }
+        // DQS scanning intentionally includes failing sample points. Only
+        // count faults from the final, trained mapped interface.
+        let mspi = self.window(regs::PSRAM_MSPI0_BASE, regs::PSRAM_MSPI0_SIZE);
+        mspi.write(regs::SPIMEM2_INT_CLR_OFFSET, regs::SPIMEM2_TRANSFER_ERRORS);
+        cache::fence();
+        boot_trace(b"PSRAM: check mapped training data\r\n");
+        let training = base + TUNING_TEST_ADDR as usize;
+        check_mapped_words(training, |index| !TUNING_REF_WORDS[index])?;
+        boot_trace(b"PSRAM: check AXI writeback\r\n");
+        for invert in [false, true, false, true] {
+            let result = verify_mapped_writeback(base, size, invert);
+            boot_trace(b"\r\n");
+            result?;
+        }
+        Ok(())
+    }
+
     fn map_psram_mmu(&self, size_bytes: usize) {
         let mspi0 = self.window(regs::PSRAM_MSPI0_BASE, regs::PSRAM_MSPI0_SIZE);
         let page_count = (size_bytes / regs::PSRAM_MMU_PAGE_SIZE) as u32;
@@ -987,31 +1051,108 @@ impl Peripherals {
     }
 }
 
-fn verify_mapping(base: usize, size: usize) -> Result<(), PsramError> {
-    // No PSRAM client exists yet. Use distinct words in the first and last
-    // MMU pages to detect a missing or aliased portion of the mapping.
-    let first = without_provenance_mut::<u32>(base);
-    let last = without_provenance_mut::<u32>(base + size - cache::CACHE_LINE_SIZE);
-    const FIRST: u32 = 0x1357_a5a5;
-    const LAST: u32 = 0x2468_5a5a;
-    if !cache::sync_psram(base, size, false) {
+const fn bus_clock_bits(divider: u32) -> u32 {
+    // These fields have the same layout for both PSRAM bus clocks.
+    if divider == 1 {
+        1 << 31
+    } else {
+        ((divider - 1) << 16) | ((divider / 2 - 1) << 8) | (divider - 1)
+    }
+}
+
+fn psram_mr8(value: u8, x8: bool) -> u8 {
+    // BL=2048, BT=0, RBX=1, MR8[6] selects x16.
+    (value & !0x4f) | 0x0b | if x8 { 0 } else { 1 << 6 }
+}
+
+fn mapped_width(value: u32, x8: bool) -> u32 {
+    let hex = regs::SPIMEM2_SDIN_HEX | regs::SPIMEM2_SDOUT_HEX;
+    if x8 { value & !hex } else { value | hex }
+}
+
+fn mapped_ctrl1(value: u32) -> u32 {
+    value | regs::SPIMEM2_FAST_WRITE_EN | regs::SPIMEM2_AR_SPLICE_EN | regs::SPIMEM2_AW_SPLICE_EN
+}
+
+fn mapped_errors() -> u32 {
+    crate::read_reg(regs::PSRAM_MSPI0_BASE + regs::SPIMEM2_INT_RAW_OFFSET)
+        & regs::SPIMEM2_TRANSFER_ERRORS
+}
+
+fn mapped_axi_status() -> u32 {
+    crate::read_reg(regs::PSRAM_MSPI0_BASE + regs::SPIMEM2_SMEM_AXI_ADDR_CTRL_OFFSET)
+}
+
+fn check_transfer() -> Result<(), PsramError> {
+    let errors = mapped_errors();
+    if errors == 0 {
+        Ok(())
+    } else {
+        Err(PsramError::MappedTransfer {
+            errors,
+            axi_status: mapped_axi_status(),
+        })
+    }
+}
+
+fn verify_mapped_writeback(base: usize, size: usize, invert: bool) -> Result<(), PsramError> {
+    // Write through the mapped cache at opposite ends of the bank. Use
+    // different full-line patterns so aliased lines cannot pass the probe.
+    let last = base + size - cache::PSRAM_CACHE_ALIGNMENT;
+    // Alternating patterns require fresh writes on every pass.
+    let probes = [(base, 0x1357_a5a5u32), (last, 0x2468_5a5a)]
+        .map(|(addr, seed)| (addr, if invert { !seed } else { seed }));
+    check_transfer()?;
+    for (addr, seed) in probes {
+        boot_trace(if addr == base {
+            b"PSRAM: first store"
+        } else {
+            b" | last store"
+        });
+        for index in 0..cache::PSRAM_CACHE_ALIGNMENT / size_of::<u32>() {
+            let dst = without_provenance_mut::<u32>(addr + index * size_of::<u32>());
+            // SAFETY: These aligned lines are mapped and exclusively owned
+            // by boot until the memory bank is published.
+            unsafe { dst.write_volatile(seed.rotate_left(index as u32)) };
+        }
+        if !cache::probe_writeback(addr) {
+            return Err(PsramError::CacheTimeout);
+        }
+        // Stop before a dependent reload if the FIFO has already faulted.
+        boot_trace(b" status");
+        check_transfer()?;
+    }
+    for (addr, seed) in probes {
+        boot_trace(if addr == base {
+            b" | first read"
+        } else {
+            b" | last read"
+        });
+        check_mapped_words(addr, |index| seed.rotate_left(index as u32))?;
+        check_transfer()?;
+    }
+    Ok(())
+}
+
+fn check_mapped_words(addr: usize, expected: impl Fn(usize) -> u32) -> Result<(), PsramError> {
+    if !cache::sync_psram(addr, cache::PSRAM_CACHE_ALIGNMENT, false) {
         return Err(PsramError::CacheTimeout);
     }
-    // SAFETY: The controller mapped the entire detected bank, including both
-    // aligned and exclusively owned probe locations.
-    unsafe {
-        first.write_volatile(FIRST);
-        last.write_volatile(LAST);
-    }
-    // Force the read to reach PSRAM instead of reading our own cache lines.
-    if !cache::sync_psram(first.addr(), cache::CACHE_LINE_SIZE, true)
-        || !cache::sync_psram(last.addr(), cache::CACHE_LINE_SIZE, true)
-    {
-        return Err(PsramError::CacheTimeout);
-    }
-    // SAFETY: Both locations remain mapped and inaccessible to other owners.
-    if unsafe { first.read_volatile() != FIRST || last.read_volatile() != LAST } {
-        return Err(PsramError::MappingVerification);
+    for index in 0..cache::PSRAM_CACHE_ALIGNMENT / size_of::<u32>() {
+        let addr = addr + index * size_of::<u32>();
+        let expected = expected(index);
+        // SAFETY: The caller supplies a live mapped probe line which no
+        // other client can access before the bank is published.
+        let actual = unsafe { without_provenance_mut::<u32>(addr).read_volatile() };
+        if actual != expected {
+            return Err(PsramError::MappingVerification {
+                addr,
+                expected,
+                actual,
+                errors: mapped_errors(),
+                axi_status: mapped_axi_status(),
+            });
+        }
     }
     Ok(())
 }

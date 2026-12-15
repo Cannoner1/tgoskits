@@ -41,6 +41,7 @@ extern "C" fn rust_entry() -> ! {
     unsafe { crate::runtime::init_trap() };
     // SAFETY: Only CPU0 is active and no watchdog consumer has been started.
     assert!(unsafe { crate::release_boot_watchdogs() });
+    crate::uart::announce_boot();
     init_percpu_layout();
     bind_cpu_area(0);
     unsafe extern "Rust" {

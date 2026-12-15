@@ -51,6 +51,7 @@ struct InitIfImpl;
 #[impl_plat_interface]
 impl InitIf for InitIfImpl {
     fn init_early(cpu_id: usize, _arg: usize) {
+        // Keep the ROM clock configuration while executing from mapped flash.
         clic::setup_primary_irq_routes();
         // SAFETY: platform entry bound this CPU area before ax-runtime calls
         // init_early; the scheduler and local IRQs are still offline.

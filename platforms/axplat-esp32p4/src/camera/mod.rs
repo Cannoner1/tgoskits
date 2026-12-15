@@ -1,0 +1,349 @@
+//! Foreground GC4023 camera preview on the ESPP4-A ST7102 panel.
+
+use core::{
+    ptr::{NonNull, without_provenance_mut},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use mmio_api::MmioRaw;
+
+use self::{
+    gc4023::{Gc4023, Gc4023Error},
+    lp_i2c::LpI2cMaster,
+    mipi_csi::{CsiCamera, CsiCameraConfig},
+    mipi_dsi::ST7102_480X854_CONFIG as PANEL,
+};
+use crate::{cache, clic, psram};
+
+mod clk;
+mod gc4023;
+mod gpio;
+mod lp_i2c;
+mod mipi_csi;
+mod mipi_dsi;
+mod regs;
+mod scale;
+
+pub use mipi_csi::{CaptureBurst, CaptureMode, SensorClock};
+
+// Keep the RAMFS partition and LCD address stable across retries.
+const FRAME: usize = CaptureMode::Full.frame_bytes();
+
+const DISPLAY: usize = PANEL.width as usize * PANEL.height as usize * 2;
+pub(super) const RESERVED: usize = 9 * 1024 * 1024;
+const _: () = {
+    assert!(FRAME * 2 + DISPLAY <= RESERVED);
+    assert!(FRAME.is_multiple_of(cache::PSRAM_CACHE_ALIGNMENT));
+    assert!(DISPLAY.is_multiple_of(cache::PSRAM_CACHE_ALIGNMENT));
+    assert!(
+        CaptureMode::Preview
+            .frame_bytes()
+            .is_multiple_of(cache::PSRAM_CACHE_ALIGNMENT)
+    );
+    assert!(
+        CaptureMode::Bayer
+            .frame_bytes()
+            .is_multiple_of(cache::PSRAM_CACHE_ALIGNMENT)
+    );
+};
+const XCLK: u8 = 21;
+const RESET: u8 = 11;
+static BUSY: AtomicBool = AtomicBool::new(false);
+static HW: Peripherals = Peripherals;
+
+struct Peripherals;
+
+impl Peripherals {
+    fn window(&self, base: usize, size: usize) -> MmioRaw {
+        // SAFETY: Only private board drivers supply these fixed identity-mapped
+        // ESP32-P4 MMIO windows. The session owns the camera and display.
+        unsafe {
+            MmioRaw::new(
+                base.into(),
+                NonNull::new(without_provenance_mut(base)).unwrap(),
+                size,
+            )
+        }
+    }
+}
+
+/// Stage and hardware status of a failed preview.
+#[derive(Debug)]
+pub enum Error {
+    /// Another session owns the MIPI hardware.
+    Busy,
+    /// External memory failed calibration or mapping.
+    Psram(crate::PsramError),
+    /// The bank is too small to partition safely.
+    Capacity,
+    /// Cache maintenance did not finish.
+    CacheTimeout,
+    /// Display initialization failed.
+    Panel(mipi_dsi::DsiError),
+    /// Sensor communication or identification failed.
+    Sensor(Gc4023Error),
+    /// CSI, ISP or capture DMA failed.
+    Capture(mipi_csi::CsiCameraError),
+    /// No completed frame in three seconds. Register values precede teardown.
+    FrameTimeout {
+        /// CSI-2 host summary before reading the detailed status.
+        host: u32,
+        /// PHY synchronization errors.
+        phy_fatal: u32,
+        /// Packet header errors.
+        packet_fatal: u32,
+        /// Frame CRC error bitmap.
+        frame_crc: u32,
+        /// Payload CRC error bitmap.
+        payload_crc: u32,
+        /// CSI bridge dimensions and line synchronization at timeout.
+        bridge_frame: u32,
+        /// ISP dimensions, Bayer order and line synchronization at timeout.
+        isp_frame: u32,
+        /// Remaining data in the CSI bridge buffer.
+        fifo_depth: u32,
+        /// Movement of the destination register in bytes since the last arm.
+        dst_delta: u32,
+        /// CSI bridge interrupt flags.
+        bridge: u32,
+        /// ISP interrupt flags.
+        isp: u32,
+        /// DW-GDMA channel enable bitmap.
+        channels: u32,
+        /// Capture DMA interrupt status.
+        dma: u32,
+        /// Data remaining in the DMA channel FIFO, separate from the CSI buffer.
+        dma_fifo: u32,
+        /// Size of the last completed CH2 block in 64-bit transfers.
+        beats: u32,
+        /// Current DMA destination.
+        dst: u32,
+    },
+}
+
+impl Error {
+    /// Whether trying another sensor timing or output format can help.
+    pub fn can_retry_capture(&self, clock: SensorClock) -> bool {
+        match self {
+            Self::FrameTimeout { bridge, .. } => {
+                clock == SensorClock::Half || mipi_csi::frame_dropped(*bridge)
+            }
+            // A sensor that cannot lock at 12 MHz may still run at 24 MHz.
+            Self::Sensor(_) => clock == SensorClock::Half,
+            _ => false,
+        }
+    }
+}
+
+/// Snapshot of display scanout, independent of the CSI capture channel.
+#[derive(Debug)]
+pub struct PanelStatus {
+    /// First byte of the reserved RGB565 display surface.
+    pub framebuffer: usize,
+    /// DSI bridge raw interrupts, including underrun and vertical sync.
+    pub bridge: u32,
+    /// Whether channel 1 is still scanning out the framebuffer.
+    pub enabled: bool,
+    /// Live channel 1 source address.
+    pub source: u32,
+    /// Channel 1 interrupt status, sampled without clearing it.
+    pub dma: u32,
+}
+
+/// Exclusive preview session. Dropping it also unwinds partial startup.
+pub struct Preview {
+    panel: bool,
+    scanout: bool,
+    xclk: bool,
+    bus: Option<LpI2cMaster<'static>>,
+    capture: Option<CsiCamera<'static>>,
+    base: usize,
+    active: usize,
+    mode: CaptureMode,
+    last_frame: u64,
+}
+
+impl Preview {
+    /// Configure the panel before arming capture on the shared DMA controller.
+    pub fn start() -> Result<Self, Error> {
+        Self::start_mode(CaptureMode::Full)
+    }
+
+    /// Start a fresh session with matched CSI bridge and DMA burst sizes.
+    pub fn start_with_burst(burst: CaptureBurst) -> Result<Self, Error> {
+        Self::open(CaptureMode::Full, burst, SensorClock::Native)
+    }
+
+    /// Select a sensor window, ISP path and matching CSI/DMA burst.
+    pub fn start_mode(mode: CaptureMode) -> Result<Self, Error> {
+        Self::start_with_clock(mode, SensorClock::Native)
+    }
+
+    /// Start a new session with a matching XCLK and CSI lane-rate selection.
+    pub fn start_with_clock(mode: CaptureMode, clock: SensorClock) -> Result<Self, Error> {
+        let burst = CaptureBurst::for_capture(mode, clock);
+        Self::open(mode, burst, clock)
+    }
+
+    fn open(mode: CaptureMode, burst: CaptureBurst, clock: SensorClock) -> Result<Self, Error> {
+        let mut session = Self::prepare_panel()?; //获取PSRAM地址，初始化ST7102,配置DMA CH1.
+        session.mode = mode;
+        let base = session.base;
+        for addr in [base, base + FRAME] {
+            sync(addr, mode.frame_bytes(), true)?; //清理采集缓冲区CACHE
+        }
+        HW.configure_camera_xclk(XCLK, Some(clock));
+        session.xclk = true;
+        HW.systimer_delay_ms(5);
+        let bus = LpI2cMaster::init(&HW, 9, 10).map_err(|e| Error::Sensor(e.into()))?;
+        // 复位摄像头，读取芯片ID 写入初始化寄存器表
+        Gc4023::init(&HW, &bus, RESET, mode.window()).map_err(Error::Sensor)?;
+
+        let bus = session.bus.insert(bus);
+        // 初始化CSI ,ISP,DMA ch2
+        let csi = CsiCamera::init(&HW, &CsiCameraConfig::gc4023(mode, burst, clock))
+            .map_err(Error::Capture)?;
+        session
+            .capture
+            .insert(csi)
+            .start(base)
+            .map_err(Error::Capture)?;
+        // 发送数据
+        Gc4023::set_stream(bus, true).map_err(Error::Sensor)?;
+        session.last_frame = clic::counter();
+        Ok(session)
+    }
+
+    fn prepare_panel() -> Result<Self, Error> {
+        let base = psram::camera_base()
+            .map_err(Error::Psram)?
+            .ok_or(Error::Capacity)?;
+        if BUSY.swap(true, Ordering::Acquire) {
+            return Err(Error::Busy);
+        }
+        let mut session = Self {
+            panel: false,
+            scanout: false,
+            xclk: false,
+            bus: None,
+            capture: None,
+            base,
+            active: 0,
+            mode: CaptureMode::Full,
+            last_frame: 0,
+        };
+        let fb = base + FRAME * 2;
+        // SAFETY: The aligned RGB565 surface is contiguous and reserved for
+        // scanout for the bank's lifetime, including shutdown and error paths.
+        unsafe { HW.init_mipi_dsi_panel(&PANEL, fb as u32, &|ms| HW.systimer_delay_ms(ms)) }
+            .map_err(Error::Panel)?;
+        session.panel = true;
+        Ok(session)
+    }
+
+    /// Show RGB565 color bars using only PSRAM, DMA channel 1 and the LCD.
+    /// The returned session keeps the framebuffer reserved until dropped.
+    pub fn show_color_bars() -> Result<Self, Error> {
+        let mut session = Self::prepare_panel()?;
+        let display = session.base + 2 * FRAME;
+        // SAFETY: CH1 is disabled and this session owns the entire surface.
+        let fb = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::with_exposed_provenance_mut::<u16>(display),
+                DISPLAY / 2,
+            )
+        };
+        scale::color_bars(fb);
+        sync(display, DISPLAY, true)?;
+        HW.start_dsi_scanout(&PANEL);
+        session.scanout = true;
+        Ok(session)
+    }
+
+    /// Sample the display before teardown disables CH1 and video output.
+    pub fn panel_status(&self) -> PanelStatus {
+        let dma = HW.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+        let bridge = HW.window(regs::DSI_BRG_BASE, regs::DSI_BRG_SIZE);
+        PanelStatus {
+            framebuffer: self.base + 2 * FRAME,
+            bridge: bridge.read::<u32>(regs::DSI_BRG_INT_RAW_OFFSET),
+            enabled: dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET) & regs::DW_GDMA_CHEN0_CH1_EN != 0,
+            source: dma.read::<u32>(regs::DW_GDMA_CH1_SAR0_OFFSET),
+            dma: dma.read::<u32>(regs::DW_GDMA_CH1_INTSTATUS0_OFFSET),
+        }
+    }
+
+    /// Publish one completed frame, or return false while DMA is running.
+    pub fn poll(&mut self) -> Result<bool, Error> {
+        let csi = self.capture.as_ref().expect("capture initialized by start");
+        if !csi.poll_frame_ready().map_err(Error::Capture)? {
+            let elapsed = clic::counter().wrapping_sub(self.last_frame) & ((1u64 << 52) - 1);
+            if elapsed >= 3 * 16_000_000 {
+                return Err(csi.timeout());
+            }
+            return Ok(false);
+        }
+
+        let completed = self.base + self.active * FRAME;
+        self.active ^= 1;
+        csi.arm_buffer(self.base + self.active * FRAME)
+            .map_err(Error::Capture)?;
+        sync(completed, self.mode.frame_bytes(), false)?;
+        let display = self.base + 2 * FRAME;
+        // SAFETY: CH2 has completed this buffer and now owns only the other
+        // one. The separate display buffer has one CPU writer and CH1 reads it.
+        unsafe {
+            scale::draw(
+                self.mode,
+                core::ptr::with_exposed_provenance(completed),
+                core::ptr::with_exposed_provenance_mut(display),
+            )
+        };
+        sync(display, DISPLAY, true)?;
+        if !self.scanout {
+            // First test capture alone. Begin competing PSRAM reads only
+            // after CH2 has delivered a frame and the CPU has rendered it.
+            HW.start_dsi_scanout(&PANEL);
+            self.scanout = true;
+        }
+        self.last_frame = clic::counter();
+        Ok(true)
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        if let Some(bus) = &self.bus {
+            let _ = Gc4023::set_stream(bus, false);
+        }
+        if let Some(csi) = &self.capture {
+            csi.stop();
+        }
+        if self.xclk {
+            HW.gpio_configure_output(RESET, false);
+            HW.configure_camera_xclk(XCLK, None);
+        }
+        if self.panel {
+            HW.gpio_set_level(PANEL.backlight_gpio, false);
+            let dma = HW.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+            dma.write::<u32>(regs::DW_GDMA_CHEN0_OFFSET, regs::DW_GDMA_CHEN0_CH1_EN_WE);
+            let bridge = HW.window(regs::DSI_BRG_BASE, regs::DSI_BRG_SIZE);
+            let misc = bridge.read::<u32>(regs::DSI_BRG_DPI_MISC_CONFIG_OFFSET);
+            bridge.write::<u32>(regs::DSI_BRG_DPI_MISC_CONFIG_OFFSET, misc & !1);
+            bridge.write::<u32>(regs::DSI_BRG_DPI_CONFIG_UPDATE_OFFSET, 1);
+        }
+        cache::fence();
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn sync(start: usize, size: usize, writeback: bool) -> Result<(), Error> {
+    // Keep IRQ-off intervals short even when invalidating a full 1080p frame.
+    const CHUNK: usize = 32 * 1024;
+    for offset in (0..size).step_by(CHUNK) {
+        if !cache::sync_dma_psram(start + offset, CHUNK.min(size - offset), writeback) {
+            return Err(Error::CacheTimeout);
+        }
+    }
+    Ok(())
+}

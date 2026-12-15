@@ -3,7 +3,9 @@
 #![cfg(target_arch = "riscv32")]
 
 mod cache;
+pub mod camera;
 mod clic;
+mod clock;
 
 use core::ptr::without_provenance_mut;
 
@@ -15,6 +17,7 @@ mod runtime;
 mod smp;
 mod sync;
 mod uart;
+pub use clock::camera_clock_info;
 pub use kernel_boot::*;
 pub use psram::{PsramError, PsramInfo, init_ramfs_psram};
 pub use uart::write_bytes;

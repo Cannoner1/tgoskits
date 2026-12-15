@@ -33,7 +33,12 @@ pub(super) static ESP32P4_SHELL: ArceosPreset = ArceosPreset {
     name: "esp32p4-shell",
     common: CommonPreset {
         defaults: CommonDefaults {
-            max_cpu_num: Some(2),
+            max_cpu_num: Some(1),
+            // Leave time for the flash-resident Shell between periodic ticks.
+            runtime: RuntimeOptions {
+                scheduler_tick_ms: Some(10),
+                ..ESP32P4.common.defaults.runtime
+            },
             ..ESP32P4.common.defaults
         },
         ..ESP32P4

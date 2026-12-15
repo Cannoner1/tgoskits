@@ -315,8 +315,10 @@ fn do_uname(_args: &str) {
     println!("ArceOS {version}{smp} {arch} {platform}");
 }
 
-fn do_help(_args: &str) {
+pub(super) fn do_help(_args: &str) {
     println!("Available commands:");
+    #[cfg(target_arch = "riscv32")]
+    println!("  camera [panel]");
     for (name, _) in CMD_TABLE {
         println!("  {name}");
     }
@@ -327,12 +329,27 @@ fn do_exit(_args: &str) {
     std::process::exit(0);
 }
 
-pub fn run_cmd(line: &[u8]) {
+pub fn run_cmd(
+    line: &[u8],
+    #[cfg(target_arch = "riscv32")]
+    input: &std::os::arceos::modules::ax_runtime::console::TaskConsoleInput,
+) {
     let Ok(line_str) = str::from_utf8(line) else {
         println!("Please enter a valid utf-8 string as the command.");
         return;
     };
     let (cmd, args) = split_whitespace(line_str);
+    #[cfg(target_arch = "riscv32")]
+    if cmd == "camera" {
+        match args.trim() {
+            "" => crate::camera::run(input),
+            "panel" => crate::camera::panel(input),
+            _ => {
+                println!("usage: camera [panel]");
+            }
+        }
+        return;
+    }
     if !cmd.is_empty() {
         for (name, func) in CMD_TABLE {
             if cmd == *name {

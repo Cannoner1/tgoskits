@@ -12,6 +12,8 @@ const UNCACHED_OFFSET: usize = 0x4000_0000;
 const UNCACHED_START: usize = SRAM_START + UNCACHED_OFFSET;
 const UNCACHED_END: usize = SRAM_END + UNCACHED_OFFSET;
 pub(super) const CACHE_LINE_SIZE: usize = 64;
+// Whole lines for either ROM L2 cache geometry (64 or 128 bytes).
+pub(super) const PSRAM_CACHE_ALIGNMENT: usize = 128;
 
 // ESP32-P4 hw_ver3 CACHE_SYNC registers.
 const SYNC_CTRL: usize = 0x3ff1_0098;
@@ -65,8 +67,47 @@ pub(super) fn fence() {
     unsafe { asm!("fence iorw, iorw", options(nostack)) };
 }
 
-/// Synchronizes aligned PSRAM lines during bring-up with CPU0 interrupts masked.
+/// Serialize runtime DMA cache commands with both cores' SRAM operations.
+pub(super) fn sync_dma_psram(start: usize, size: usize, writeback: bool) -> bool {
+    CACHE_SYNC_LOCK.with(|| sync_psram(start, size, writeback))
+}
+
+/// Caller holds CACHE_SYNC_LOCK or is in single-core PSRAM bring-up.
 pub(super) fn sync_psram(start: usize, size: usize, writeback: bool) -> bool {
+    sync_psram_inner(start, size, writeback, |_| {})
+}
+
+/// Keep probe tracing out of the DMA path and use the same cache sequence.
+pub(super) fn probe_writeback(start: usize) -> bool {
+    sync_psram_inner(start, PSRAM_CACHE_ALIGNMENT, true, crate::uart::boot_trace)
+}
+
+fn sync_psram_inner(start: usize, size: usize, writeback: bool, trace: impl Fn(&[u8])) -> bool {
+    debug_assert!(start.is_multiple_of(PSRAM_CACHE_ALIGNMENT));
+    debug_assert!(size.is_multiple_of(PSRAM_CACHE_ALIGNMENT));
+
+    // ESP-IDF ESP32-P4 cache_ll_writeback_addr drains L1 before L2.
+    // Keeping writeback separate from invalidation lets L2 receive all
+    // dirty lines from L1 before the writeback to external memory.
+    if writeback {
+        trace(b" L1-WB");
+        if !sync_psram_cache_level(L1_DCACHE, start, size, WRITEBACK) {
+            return false;
+        }
+        trace(b" L2-WB");
+        if !sync_psram_cache_level(L2_CACHE, start, size, WRITEBACK) {
+            return false;
+        }
+    }
+    trace(b" L1-INV");
+    if !sync_psram_cache_level(L1_DCACHE, start, size, INVALIDATE) {
+        return false;
+    }
+    trace(b" L2-INV");
+    sync_psram_cache_level(L2_CACHE, start, size, INVALIDATE)
+}
+
+fn sync_psram_cache_level(map: u32, start: usize, size: usize, command: u32) -> bool {
     fn wait_until(mask: u32, expected: u32) -> bool {
         for _ in 0..1_000_000 {
             if read_reg(SYNC_CTRL) & mask == expected {
@@ -77,24 +118,15 @@ pub(super) fn sync_psram(start: usize, size: usize, writeback: bool) -> bool {
         false
     }
 
-    debug_assert!(start.is_multiple_of(CACHE_LINE_SIZE));
-    debug_assert!(size.is_multiple_of(CACHE_LINE_SIZE));
     fence();
     if !wait_until(SYNC_ACTIVE, 0) {
         return false;
     }
-    write_reg(SYNC_MAP, L1_DCACHE | L2_CACHE);
+    write_reg(SYNC_MAP, map);
     write_reg(SYNC_ADDR, start as u32);
     write_reg(SYNC_SIZE, size as u32);
     fence();
-    write_reg(
-        SYNC_CTRL,
-        if writeback {
-            WRITEBACK_INVALIDATE
-        } else {
-            INVALIDATE
-        },
-    );
+    write_reg(SYNC_CTRL, command);
     fence();
     let done = wait_until(SYNC_ACTIVE | SYNC_DONE, SYNC_DONE);
     fence();

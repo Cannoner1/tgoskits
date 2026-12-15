@@ -9,6 +9,8 @@ use std::{print, println};
 #[cfg(all(feature = "arceos", not(target_arch = "riscv32")))]
 use ax_std as _;
 
+#[cfg(target_arch = "riscv32")]
+mod camera;
 mod cmd;
 
 use std::io::prelude::*;
@@ -61,17 +63,20 @@ pub extern "C" fn main() {
             return;
         }
     };
-    run_shell(|| {
-        let mut item = [RxItem::default()];
-        if let Err(error) = input.read(&mut item) {
-            println!("UART0 input failed: {error:?}");
-            return None;
-        }
-        Some(match item[0] {
-            RxItem::Byte { byte, .. } => KeyboardEvent::Byte(byte),
-            RxItem::Overrun => KeyboardEvent::Overrun,
-        })
-    });
+    run_shell(
+        || {
+            let mut item = [RxItem::default()];
+            if let Err(error) = input.read(&mut item) {
+                println!("UART0 input failed: {error:?}");
+                return None;
+            }
+            Some(match item[0] {
+                RxItem::Byte { byte, .. } => KeyboardEvent::Byte(byte),
+                RxItem::Overrun => KeyboardEvent::Overrun,
+            })
+        },
+        &input,
+    );
 }
 
 enum KeyboardEvent {
@@ -80,13 +85,17 @@ enum KeyboardEvent {
     Overrun,
 }
 
-fn run_shell(mut read_event: impl FnMut() -> Option<KeyboardEvent>) {
+fn run_shell(
+    mut read_event: impl FnMut() -> Option<KeyboardEvent>,
+    #[cfg(target_arch = "riscv32")]
+    input: &std::os::arceos::modules::ax_runtime::console::TaskConsoleInput,
+) {
     let mut stdout = std::io::stdout();
     let mut buf = [0; MAX_CMD_LEN];
     let mut cursor = 0;
     let mut discarded = false;
     let mut previous_cr = false;
-    cmd::run_cmd(b"help");
+    cmd::do_help("");
     print_prompt();
 
     while let Some(event) = read_event() {
@@ -114,7 +123,11 @@ fn run_shell(mut read_event: impl FnMut() -> Option<KeyboardEvent>) {
                 if discarded {
                     println!("Input lost or line too long. Try again.");
                 } else if cursor > 0 {
-                    cmd::run_cmd(&buf[..cursor]);
+                    cmd::run_cmd(
+                        &buf[..cursor],
+                        #[cfg(target_arch = "riscv32")]
+                        input,
+                    );
                 }
                 cursor = 0;
                 discarded = false;

@@ -23,8 +23,30 @@ const RX_OVERRUN: u32 = 1 << 4;
 const RX_TIMEOUT: u32 = 1 << 8;
 const RX_IRQS: u32 = RX_FULL | RX_ERROR | RX_OVERRUN | RX_TIMEOUT;
 const RX_FIFO_CAPACITY: usize = 128;
+const TX_FIFO_CAPACITY: u32 = 128;
 const RX_THRESHOLD_MASK: u32 = 0xff;
 const RX_TIMEOUT_CONFIG_MASK: u32 = (0x3ff << 2) | 1;
+
+fn tx_fifo_full() -> bool {
+    (read_reg(STATUS) >> 16) & 0xff >= TX_FIFO_CAPACITY
+}
+
+/// Best-effort ROM handoff notice from HP CPU0, before binding per-CPU state.
+pub(super) fn announce_boot() {
+    boot_trace(b"ArceOS ESP32-P4: entered kernel\r\n");
+}
+
+/// Short progress messages before CPU1 starts, with local IRQs masked.
+#[inline(never)]
+pub(super) fn boot_trace(message: &[u8]) {
+    // No other writer is active. A busy UART must never block kernel entry.
+    for &byte in message {
+        if !(0..10_000).any(|_| !tx_fifo_full()) {
+            return;
+        }
+        write_reg(UART0, byte.into());
+    }
+}
 
 /// Writes bytes to the polling UART0 TX console configured by the ROM.
 pub fn write_bytes(bytes: &[u8]) {
@@ -32,7 +54,7 @@ pub fn write_bytes(bytes: &[u8]) {
     for chunk in bytes.chunks(16) {
         TX_LOCK.with(|| {
             for &byte in chunk {
-                while (read_reg(STATUS) >> 16) & 0xff >= 128 {
+                while tx_fifo_full() {
                     spin_loop();
                 }
                 write_reg(UART0, byte.into());
