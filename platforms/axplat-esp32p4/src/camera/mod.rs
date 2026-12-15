@@ -24,7 +24,7 @@ mod mipi_dsi;
 mod regs;
 mod scale;
 
-pub use mipi_csi::{CaptureBurst, CaptureMode, SensorClock};
+pub use mipi_csi::{CaptureBurst, CaptureDump, CaptureMode, CaptureStatus, SensorClock, Tuning};
 pub use mipi_dsi::PanelProbe;
 pub use gc4023::Gc4023Info;
 pub use lp_i2c::LpI2cError;
@@ -223,7 +223,12 @@ impl Preview {
 
     /// Start a fresh session with matched CSI bridge and DMA burst sizes.
     pub fn start_with_burst(burst: CaptureBurst) -> Result<Self, Error> {
-        Self::open(CaptureMode::Full, burst, SensorClock::Native)
+        Self::open(
+            CaptureMode::Full,
+            burst,
+            SensorClock::Native,
+            Tuning::DEFAULT,
+        )
     }
 
     /// Select a sensor window, ISP path and matching CSI/DMA burst.
@@ -233,11 +238,25 @@ impl Preview {
 
     /// Start a new session with a matching XCLK and CSI lane-rate selection.
     pub fn start_with_clock(mode: CaptureMode, clock: SensorClock) -> Result<Self, Error> {
-        let burst = CaptureBurst::for_capture(mode, clock);
-        Self::open(mode, burst, clock)
+        Self::start_tuned(mode, clock, Tuning::DEFAULT)
     }
 
-    fn open(mode: CaptureMode, burst: CaptureBurst, clock: SensorClock) -> Result<Self, Error> {
+    /// Start a new session with explicit CSI bridge and DW-GDMA handshake knobs.
+    pub fn start_tuned(
+        mode: CaptureMode,
+        clock: SensorClock,
+        tuning: Tuning,
+    ) -> Result<Self, Error> {
+        let burst = CaptureBurst::for_capture(mode, clock);
+        Self::open(mode, burst, clock, tuning)
+    }
+
+    fn open(
+        mode: CaptureMode,
+        burst: CaptureBurst,
+        clock: SensorClock,
+        tuning: Tuning,
+    ) -> Result<Self, Error> {
         let mut session = Self::prepare_panel()?; //获取PSRAM地址，初始化ST7102,配置DMA CH1.
         session.mode = mode;
         let base = session.base;
@@ -253,8 +272,11 @@ impl Preview {
 
         let bus = session.bus.insert(bus);
         // 初始化CSI ,ISP,DMA ch2
-        let csi = CsiCamera::init(&HW, &CsiCameraConfig::gc4023(mode, burst, clock))
-            .map_err(Error::Capture)?;
+        let csi = CsiCamera::init(
+            &HW,
+            &CsiCameraConfig::gc4023(mode, burst, clock).with_tuning(tuning),
+        )
+        .map_err(Error::Capture)?;
         session
             .capture
             .insert(csi)
@@ -367,6 +389,33 @@ impl Preview {
         self.capture.as_ref().map_or(0, CsiCamera::progress)
     }
 
+    /// Live capture registers, sampled and then cleared of bridge events.
+    pub fn capture_status(&self) -> CaptureStatus {
+        self.capture
+            .as_ref()
+            .map_or_else(CaptureStatus::default, CsiCamera::status)
+    }
+
+    /// Every capture register read back, for attributing a stall to one stage.
+    pub fn capture_dump(&self) -> CaptureDump {
+        self.capture
+            .as_ref()
+            .map_or_else(CaptureDump::default, CsiCamera::dump)
+    }
+
+    /// First 64 bytes the capture DMA wrote into the buffer it currently owns.
+    pub fn capture_head(&self) -> Result<[u8; 64], Error> {
+        let Some(csi) = self.capture.as_ref() else {
+            return Ok([0; 64]);
+        };
+        let dst = csi.destination_address();
+        sync(dst, 64, false)?;
+        // SAFETY: The armed buffer is a reserved, aligned PSRAM region that the
+        // capture DMA writes, and the invalidate above makes the CPU read the
+        // bytes the DMA actually stored.
+        Ok(unsafe { core::ptr::with_exposed_provenance::<[u8; 64]>(dst).read_volatile() })
+    }
+
     /// Publish one completed frame, or return false while DMA is running.
     pub fn poll(&mut self) -> Result<bool, Error> {        let csi = self.capture.as_ref().expect("capture initialized by start");
         if !csi.poll_frame_ready().map_err(Error::Capture)? {
@@ -473,6 +522,303 @@ fn probe_sensor_inner() -> Result<SensorProbe, Error> {
         address_count,
         sensor: Gc4023::probe(&HW, &bus, RESET),
     })
+}
+
+/// Outcome of one standalone GDMA memory-to-memory copy case.
+#[derive(Debug, Default)]
+pub struct DmaTestReport {
+    /// Bytes the case asked the DMA to copy.
+    pub copy_bytes: u32,
+    /// Whether a completion flag or the full beat count was observed.
+    pub completed: bool,
+    /// Poll iterations spent waiting for completion.
+    pub polls: u32,
+    /// First byte that differed from the source pattern, if any.
+    pub mismatch: Option<usize>,
+    /// CH2 interrupt status at the end of the wait.
+    pub intstatus: u32,
+    /// Channel enable bitmap at the end of the wait.
+    pub chen0: u32,
+    /// Bytes `DAR0` advanced during the copy.
+    pub dar_delta: u32,
+    /// Completed beats and data left in the DMA FIFO.
+    pub status0: u32,
+    pub status1: u32,
+    /// Channel registers as they were armed.
+    pub cfg1: u32,
+    pub ctl0: u32,
+    pub ctl1: u32,
+    /// First 16 byte values found at the destination after the copy.
+    pub first: [u8; 16],
+}
+
+struct DmaLog;
+
+impl core::fmt::Write for DmaLog {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        crate::write_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn dlog(args: core::fmt::Arguments) {
+    use core::fmt::Write;
+    let _ = core::fmt::write(&mut DmaLog, args);
+    crate::write_bytes(b"\r\n");
+}
+
+/// Copy a pattern inside PSRAM with DW-GDMA CH2 alone (no CSI, ISP or panel
+/// involved). Verifies whether the DMA destination write path works at all.
+/// Resets the shared DMA controller, so the DSI scanout stops until the next session.
+pub fn dmatest() -> Result<[DmaTestReport; 4], Error> {
+    if BUSY.swap(true, Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    let result = dmatest_inner();
+    BUSY.store(false, Ordering::Release);
+    result
+}
+
+fn dmatest_inner() -> Result<[DmaTestReport; 4], Error> {
+    const BYTES: usize = 4096;
+    let base = psram::camera_base()
+        .map_err(Error::Psram)?
+        .ok_or(Error::Capacity)?;
+    let src = base + 4096;
+    let dst = base;
+    dlog(format_args!("base={base:#x} src={src:#x} dst={dst:#x}"));
+
+    dlog(format_args!("clocks"));
+    let clkrst = HW.window(regs::HP_SYS_CLKRST_BASE, regs::HP_SYS_CLKRST_SIZE);
+    let clk0 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_SOC_CLK_CTRL0_OFFSET);
+    clkrst.write::<u32>(
+        regs::HP_SYS_CLKRST_SOC_CLK_CTRL0_OFFSET,
+        clk0 | regs::HP_SYS_CLKRST_GDMA_CPU_CLK_EN,
+    );
+    let clk1 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_SOC_CLK_CTRL1_OFFSET);
+    clkrst.write::<u32>(
+        regs::HP_SYS_CLKRST_SOC_CLK_CTRL1_OFFSET,
+        clk1 | regs::HP_SYS_CLKRST_GDMA_SYS_CLK_EN,
+    );
+    dlog(format_args!("pulse rst_en_gdma"));
+    let rst = clkrst.read::<u32>(regs::HP_SYS_CLKRST_HP_RST_EN0_OFFSET);
+    clkrst.write::<u32>(
+        regs::HP_SYS_CLKRST_HP_RST_EN0_OFFSET,
+        rst | regs::HP_SYS_CLKRST_RST_EN_GDMA,
+    );
+    clkrst.write::<u32>(
+        regs::HP_SYS_CLKRST_HP_RST_EN0_OFFSET,
+        rst & !regs::HP_SYS_CLKRST_RST_EN_GDMA,
+    );
+
+    dlog(format_args!("dmac reset write"));
+    let dma = HW.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+    dma.write::<u32>(regs::DW_GDMA_RESET0_OFFSET, regs::DW_GDMA_RESET0_DMAC_RST);
+    let mut reset_seen = false;
+    for _ in 0..100_000 {
+        if dma.read::<u32>(regs::DW_GDMA_RESET0_OFFSET) & regs::DW_GDMA_RESET0_DMAC_RST == 0 {
+            reset_seen = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let reset = dma.read::<u32>(regs::DW_GDMA_RESET0_OFFSET);
+    dlog(format_args!("dmac reset read={reset:#x}"));
+    if !reset_seen {
+        return Err(Error::Capture(mipi_csi::CsiCameraError::DmaError(reset)));
+    }
+    dma.write::<u32>(
+        regs::DW_GDMA_CFG0_OFFSET,
+        regs::DW_GDMA_CFG0_DMAC_EN | regs::DW_GDMA_CFG0_INT_EN,
+    );
+    dlog(format_args!(
+        "cfg0={:#x}",
+        dma.read::<u32>(regs::DW_GDMA_CFG0_OFFSET)
+    ));
+
+    // Pattern source and clean destination lines before the DMA writes.
+    // SAFETY: `src`..`dst + BYTES` lies in the reserved camera PSRAM region.
+    unsafe {
+        let pattern = core::slice::from_raw_parts_mut(
+            core::ptr::with_exposed_provenance_mut::<u8>(src),
+            BYTES,
+        );
+        for (i, b) in pattern.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(0x5a);
+        }
+    }
+    dlog(format_args!("sync src writeback"));
+    sync(src, BYTES, true)?;
+    dlog(format_args!("sync dst writeback"));
+    sync(dst, BYTES, true)?;
+    dlog(format_args!("setup done"));
+
+    // (bytes, msize field, arlen items): 64 B control burst, 4 KiB with
+    // 8-item (64 B) bursts, 4 KiB with 128-item bursts, and the CSI channel's
+    // 512-item / 16-burst settings. Stop before any PSRAM read on a stall.
+    let cases: [(usize, u32, u32); 4] = [
+        (64, 2, 0),
+        (BYTES, 2, 0),
+        (BYTES, 6, 0),
+        (BYTES, 8, 16),
+    ];
+    let mut reports = [
+        DmaTestReport::default(),
+        DmaTestReport::default(),
+        DmaTestReport::default(),
+        DmaTestReport::default(),
+    ];
+    for (index, (slot, &(bytes, msize, arlen))) in reports.iter_mut().zip(&cases).enumerate() {
+        dlog(format_args!(
+            "case {index} arm bytes={bytes} msize={msize} arlen={arlen}"
+        ));
+        // Software handshakes for a plain memory-to-memory move.
+        let cfg1 = (1u32 << 3) | (1u32 << 4) | (1u32 << 17) | (4u32 << 23) | (4u32 << 27);
+        let ctl0 = 1u32 | (1u32 << 2) | (3u32 << 8) | (3u32 << 11) | (msize << 14) | (msize << 18);
+        let ctl1 = if arlen > 0 {
+            (1u32 << 6) | (arlen << 7) | (1u32 << 15) | (arlen << 16)
+        } else {
+            0
+        };
+        dma.write::<u32>(regs::DW_GDMA_CHEN0_OFFSET, regs::DW_GDMA_CHEN0_CH2_EN_WE);
+        dma.write::<u32>(regs::DW_GDMA_CH2_INTCLEAR0_OFFSET, 0xffff_ffff);
+        dma.write::<u32>(regs::DW_GDMA_CH2_CFG0_OFFSET, 0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_CFG1_OFFSET, cfg1);
+        dma.write::<u32>(regs::DW_GDMA_CH2_CTL0_OFFSET, ctl0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_CTL1_OFFSET, ctl1);
+        dma.write::<u32>(regs::DW_GDMA_CH2_SAR0_OFFSET, src as u32);
+        dma.write::<u32>(regs::DW_GDMA_CH2_SAR1_OFFSET, 0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET, dst as u32);
+        dma.write::<u32>(regs::DW_GDMA_CH2_DAR1_OFFSET, 0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_BLOCK_TS0_OFFSET, (bytes / 8 - 1) as u32);
+        dma.write::<u32>(regs::DW_GDMA_CH2_SSTATAR0_OFFSET, 0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_DSTATAR0_OFFSET, 0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_LLP0_OFFSET, 0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_LLP1_OFFSET, 0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_INTSTATUS_ENABLE0_OFFSET, 0xffff_ffff);
+        cache::fence();
+        dlog(format_args!("case {index} enable"));
+        dma.write::<u32>(
+            regs::DW_GDMA_CHEN0_OFFSET,
+            regs::DW_GDMA_CHEN0_CH2_EN | regs::DW_GDMA_CHEN0_CH2_EN_WE,
+        );
+        dlog(format_args!("case {index} polling"));
+        let mut polls = 0u32;
+        let mut intstatus = 0u32;
+        let mut chen0 = 0u32;
+        while polls < 100_000 {
+            intstatus = dma.read::<u32>(regs::DW_GDMA_CH2_INTSTATUS0_OFFSET);
+            chen0 = dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET);
+            if polls % 25_000 == 0 {
+                let dar = dma.read::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET);
+                dlog(format_args!(
+                    "case {index} poll {polls} int={intstatus:#x} chen={chen0:#x} dar={:#x}",
+                    dar.wrapping_sub(dst as u32)
+                ));
+            }
+            if intstatus & ((0x3ff << 5) | (0x3f << 16) | (1 << 25) | (1 << 31) | 3) != 0
+                || chen0 & regs::DW_GDMA_CHEN0_CH2_EN == 0
+            {
+                break;
+            }
+            polls += 1;
+            core::hint::spin_loop();
+        }
+        let status0 = dma.read::<u32>(regs::DW_GDMA_CH2_STATUS0_OFFSET);
+        let status1 = dma.read::<u32>(regs::DW_GDMA_CH2_STATUS1_OFFSET);
+        let dar_delta = dma
+            .read::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET)
+            .wrapping_sub(dst as u32);
+        dlog(format_args!(
+            "case {index} wait done polls={polls} int={intstatus:#x} chen={chen0:#x} Dar_delta={dar_delta:#x} s0={status0:#x} s1={status1:#x}"
+        ));
+        if chen0 & regs::DW_GDMA_CHEN0_CH2_EN != 0 {
+            dlog(format_args!("case {index} abort"));
+            dma.write::<u32>(
+                regs::DW_GDMA_CHEN1_OFFSET,
+                regs::DW_GDMA_CHEN1_CH2_ABORT | regs::DW_GDMA_CHEN1_CH2_ABORT_WE,
+            );
+            for _ in 0..50_000 {
+                if dma.read::<u32>(regs::DW_GDMA_CHEN1_OFFSET) & regs::DW_GDMA_CHEN1_CH2_ABORT == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            dlog(format_args!(
+                "case {index} abort reg={:#x}",
+                dma.read::<u32>(regs::DW_GDMA_CHEN1_OFFSET)
+            ));
+            dma.write::<u32>(regs::DW_GDMA_CHEN0_OFFSET, regs::DW_GDMA_CHEN0_CH2_EN_WE);
+            dlog(format_args!(
+                "case {index} disabled chen0={:#x}",
+                dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET)
+            ));
+        }
+        dma.write::<u32>(regs::DW_GDMA_CH2_INTCLEAR0_OFFSET, 0xffff_ffff);
+
+        let beats = (bytes / 8) as u32;
+        let completed = intstatus & 3 != 0
+            || (chen0 & regs::DW_GDMA_CHEN0_CH2_EN == 0 && status0 & 0x3f_ffff == beats);
+        if !completed {
+            dlog(format_args!(
+                "case {index} stalled: PSRAM int_raw={:#x} axi_ctrl={:#x}",
+                crate::read_reg(0x5008_e0c8),
+                crate::read_reg(0x5008_e178)
+            ));
+            dlog(format_args!(
+                "case {index} skipping PSRAM read after stall; reboot before retry"
+            ));
+            *slot = DmaTestReport {
+                copy_bytes: bytes as u32,
+                completed,
+                polls,
+                mismatch: None,
+                intstatus,
+                chen0,
+                dar_delta,
+                status0,
+                status1,
+                cfg1,
+                ctl0,
+                ctl1,
+                first: [0u8; 16],
+            };
+            return Ok(reports);
+        }
+        dlog(format_args!("case {index} sync dst invalidate"));
+        sync(dst, BYTES, false)?;
+        dlog(format_args!("case {index} compare"));
+        // SAFETY: `dst` was just invalidated so the CPU reads what the DMA stored.
+        let copied = unsafe {
+            core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<u8>(dst), bytes)
+        };
+        let mismatch = copied
+            .iter()
+            .enumerate()
+            .position(|(i, &b)| b != (i as u8).wrapping_mul(7).wrapping_add(0x5a));
+        let mut first = [0u8; 16];
+        first.copy_from_slice(&copied[..16]);
+        dlog(format_args!(
+            "case {index} result completed={completed} mismatch={mismatch:?}"
+        ));
+        *slot = DmaTestReport {
+            copy_bytes: bytes as u32,
+            completed,
+            polls,
+            mismatch,
+            intstatus,
+            chen0,
+            dar_delta,
+            status0,
+            status1,
+            cfg1,
+            ctl0,
+            ctl1,
+            first,
+        };
+    }
+    dlog(format_args!("all cases finished"));
+    Ok(reports)
 }
 
 fn sync(start: usize, size: usize, writeback: bool) -> Result<(), Error> {

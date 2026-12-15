@@ -6,6 +6,8 @@
 
 use core::sync::atomic::{Ordering, fence};
 
+use mmio_api::MmioRaw;
+
 use super::{Peripherals, gc4023::Window, regs};
 
 /// Capture profiles in order of decreasing DMA traffic.
@@ -46,15 +48,6 @@ impl CaptureMode {
         };
         width as usize * height as usize * bits_per_pixel / 8
     }
-
-    /// Lower bound of the bridge pixel filter. The ISP modes keep embedded
-    /// metadata (`0x12`) out; the raw path copies ESP-IDF's CSI controller.
-    const fn data_type_min(self) -> u32 {
-        match self {
-            Self::Raw => 0x12,
-            Self::Full | Self::Preview | Self::Bayer => 0x18,
-        }
-    }
 }
 
 /// GC4023 input clock and matching CSI D-PHY operating range.
@@ -85,6 +78,7 @@ impl SensorClock {
 #[derive(Clone, Copy, Debug)]
 pub struct CsiCameraConfig {
     pub burst: CaptureBurst,
+    pub tuning: Tuning,
     pub mode: CaptureMode,
     pub width: u32,
     pub height: u32,
@@ -93,6 +87,55 @@ pub struct CsiCameraConfig {
     /// `0=BGGR`, `1=GBRG`, `2=GRBG`, `3=RGGB`.
     pub bayer_order: u32,
     pub byte_swap_en: bool,
+}
+
+/// CSI bridge and DW-GDMA handshake knobs. [`Tuning::DEFAULT`] reproduces the
+/// ESP-IDF `isp_dma` output channel, which is the reference for this path.
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// `CSI_BRG_DMA_BURST_LEN`, 64-bit words per bridge request.
+    pub bridge_burst_len: u32,
+    /// `CSI_BRG_CSI_BUF_AFULL_THRD`, words that trigger a request.
+    pub afull_thrd: u32,
+    /// `CSI_BRG_DMABLK_SIZE`, requests per bridge block.
+    pub dmablk_size: u32,
+    /// Re-latch the bridge request size per block instead of per frame.
+    pub upd_by_blk: bool,
+    /// Lower bound of the bridge pixel filter.
+    pub data_type_min: u32,
+    /// `CSI_BRG_HAS_HSYNC_E`, strip the line sync words the source sends.
+    pub has_hsync: bool,
+    /// `CSI_BRG_VADR_NUM_CHECK`, report a real row count mismatch.
+    pub vadr_check: bool,
+    /// Raw `SRC_MSIZE`/`DST_MSIZE` field, `n` meaning `2^(n-1)` items.
+    pub gdma_msize: u32,
+    /// `CTL1.IOC_BLKTFR`. ESP-IDF leaves it clear for contiguous transfers.
+    pub ct1_ioc: bool,
+    /// Program `SSTATAR0` with the bridge data port like ESP-IDF. Tests whether
+    /// the peripheral status fetch interferes with the transfer.
+    pub status_fetch: bool,
+    /// Use the DMA engine as flow controller (`tt_fc = P2M_DMAC`, bridge bit 17
+    /// clear) instead of the CSI bridge (`tt_fc = P2M_SRC`, bridge bit 17 set).
+    pub dma_flow_ctrl: bool,
+    /// Set `CSI_BRIG_CLK_EN` so the bridge register clock never gates.
+    pub bridge_clk_on: bool,
+}
+
+impl Tuning {
+    pub const DEFAULT: Self = Self {
+        bridge_burst_len: 512,
+        afull_thrd: 960,
+        dmablk_size: 8191,
+        upd_by_blk: false,
+        data_type_min: 0x12,
+        has_hsync: true,
+        vadr_check: false,
+        gdma_msize: 8,
+        ct1_ioc: false,
+        status_fetch: true,
+        dma_flow_ctrl: false,
+        bridge_clk_on: false,
+    };
 }
 
 /// Number of 64-bit words per CSI bridge request. The bridge and DW-GDMA
@@ -125,11 +168,6 @@ impl CaptureBurst {
             Self::Preview => 64,
         }
     }
-
-    const fn msize(self) -> u32 {
-        // DW-GDMA encodes 4, 8, ..., 512 items as 1, 2, ..., 8.
-        self.words().ilog2() - 1
-    }
 }
 
 impl CsiCameraConfig {
@@ -137,6 +175,7 @@ impl CsiCameraConfig {
         let (width, height) = mode.dimensions();
         Self {
             burst,
+            tuning: Tuning::DEFAULT,
             mode,
             width: width as u32,
             height: height as u32,
@@ -147,11 +186,23 @@ impl CsiCameraConfig {
         }
     }
 
+    pub const fn with_tuning(mut self, tuning: Tuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
     // The CSI host always prefixes every line with hsync words, so the bridge
     // must strip them (`has_hsync_e`) and the ISP then sees plain lines.
     // The bridge uses actual dimensions and ISP uses dimensions minus one.
     fn bridge_frame(&self) -> u32 {
-        self.height | (self.width << 12) | (1 << 24)
+        let mut value = self.height | (self.width << 12);
+        if self.tuning.has_hsync {
+            value |= regs::CSI_BRG_FRAME_CFG_HAS_HSYNC_E;
+        }
+        if self.tuning.vadr_check {
+            value |= regs::CSI_BRG_FRAME_CFG_VADR_NUM_CHECK;
+        }
+        value
     }
 
     fn isp_frame(&self) -> u32 {
@@ -172,11 +223,99 @@ pub enum CsiCameraError {
     DmaError(u32),
 }
 
+/// Live capture registers, sampled without disturbing the running transfer.
+#[derive(Debug, Default)]
+pub struct CaptureStatus {
+    /// CSI bridge raw interrupts raised since the previous sample.
+    pub bridge: u32,
+    /// Words currently held in the CSI bridge buffer.
+    pub fifo_depth: u32,
+    /// Almost-full threshold the bridge uses to raise a DMA request.
+    pub bridge_afull: u32,
+    /// Bytes the capture DMA has written into the armed buffer.
+    pub dst_delta: u32,
+    /// ISP raw interrupts.
+    pub isp: u32,
+    /// Capture DMA interrupt status.
+    pub dma: u32,
+    /// Data left in the capture DMA channel FIFO.
+    pub dma_fifo: u32,
+    /// CSI-2 host interrupt summary.
+    pub host: u32,
+    /// Frame CRC error bitmap.
+    pub frame_crc: u32,
+    /// Payload CRC error bitmap.
+    pub payload_crc: u32,
+    /// DW-GDMA channel enable bitmap.
+    pub channels: u32,
+    /// Completed beats of the current DMA block.
+    pub beats: u32,
+}
+
+/// Every register the capture path depends on, read back while it runs.
+#[derive(Debug, Default)]
+pub struct CaptureDump {
+    /// Global DMA controller configuration and channel-enable bitmap.
+    pub gdma_cfg0: u32,
+    pub gdma_chen0: u32,
+    /// Controller reset bit, expected to read back zero.
+    pub gdma_reset0: u32,
+    /// Combined per-channel interrupt status, bit `n` for channel `n + 1`.
+    pub gdma_intstatus0: u32,
+    /// Controller-wide slave interface and ECC errors.
+    pub gdma_common_int: u32,
+    /// Channel 2 address, size and descriptor registers.
+    pub ch2_sar0: u32,
+    pub ch2_dar0: u32,
+    pub ch2_block_ts: u32,
+    pub ch2_llp0: u32,
+    pub ch2_ctl0: u32,
+    pub ch2_ctl1: u32,
+    pub ch2_cfg0: u32,
+    pub ch2_cfg1: u32,
+    /// Completed beats of the current block, and data left in the FIFO.
+    pub ch2_status0: u32,
+    pub ch2_status1: u32,
+    /// Peripheral status the controller fetched from `SSTATAR0`/`DSTATAR0`.
+    pub ch2_sstat: u32,
+    pub ch2_dstat: u32,
+    pub ch2_sstatar0: u32,
+    pub ch2_dstatar0: u32,
+    pub ch2_intstatus_enable0: u32,
+    pub ch2_intsignal_enable0: u32,
+    pub ch2_intstatus0: u32,
+    pub ch2_intstatus1: u32,
+    /// CSI bridge configuration as the hardware latched it.
+    pub brg_clk_en: u32,
+    pub brg_csi_en: u32,
+    pub brg_dma_req_cfg: u32,
+    pub brg_dma_req_interval: u32,
+    pub brg_buf_flow_ctl: u32,
+    pub brg_data_type_cfg: u32,
+    pub brg_frame_cfg: u32,
+    pub brg_dmablk_size: u32,
+    pub brg_host_ctrl: u32,
+    pub brg_host_cm_ctrl: u32,
+    pub brg_int_ena: u32,
+    /// CSI bridge interrupt flags, read and cleared by the dump.
+    pub brg_int_raw: u32,
+    /// ISP control, frame geometry, clock gate and interrupt state.
+    pub isp_cntl: u32,
+    pub isp_frame_cfg: u32,
+    pub isp_clk_en: u32,
+    pub isp_int_raw: u32,
+    pub isp_int_ena: u32,
+    /// ISP clock source selector, gate and divider registers.
+    pub clk_ctrl25: u32,
+    pub clk_ctrl26: u32,
+}
+
 /// Active MIPI CSI + ISP + DW-GDMA CH2 capture pipeline controller.
 pub struct CsiCamera<'a> {
     periph: &'a Peripherals,
     transfer_qwords: u32,
     destination: core::cell::Cell<u32>,
+    tuning: Tuning,
     isp_enable: bool,
 }
 
@@ -241,6 +380,7 @@ impl<'a> CsiCamera<'a> {
             periph,
             transfer_qwords: (cfg.mode.frame_bytes() / 8) as u32,
             destination: core::cell::Cell::new(0),
+            tuning: cfg.tuning,
             isp_enable: !matches!(cfg.mode, CaptureMode::Raw),
         };
         if let Err(error) = Self::init_isp(periph, cfg) {
@@ -248,7 +388,7 @@ impl<'a> CsiCamera<'a> {
             return Err(error);
         }
         // Ensure DW-GDMA is enabled without resetting CH1, and configure CH2.
-        Self::init_dw_gdma_ch2(periph, cfg.burst);
+        Self::init_dw_gdma_ch2(periph, cfg.tuning);
         Ok(camera)
     }
 
@@ -288,24 +428,32 @@ impl<'a> CsiCamera<'a> {
 
     fn init_csi_bridge(periph: &Peripherals, cfg: &CsiCameraConfig) {
         let brg = periph.window(regs::CSI_BRG_BASE, regs::CSI_BRG_SIZE);
+        let tuning = cfg.tuning;
+        if tuning.bridge_clk_on {
+            brg.write::<u32>(regs::CSI_BRG_CLK_EN_OFFSET, 1);
+        }
         brg.write::<u32>(regs::CSI_BRG_CSI_EN_OFFSET, 0);
         brg.write::<u32>(regs::CSI_BRG_FRAME_CFG_OFFSET, cfg.bridge_frame());
-        brg.write::<u32>(regs::CSI_BRG_BUF_FLOW_CTL_OFFSET, 960);
-        // Pixel filter range: RAW10 (`0x2b`) always passes. The lower bound
-        // depends on the mode, see `CaptureMode::data_type_min`.
+        brg.write::<u32>(regs::CSI_BRG_BUF_FLOW_CTL_OFFSET, tuning.afull_thrd);
         brg.write::<u32>(
             regs::CSI_BRG_DATA_TYPE_CFG_OFFSET,
-            cfg.mode.data_type_min() | (0x2fu32 << 8),
+            tuning.data_type_min | (0x2fu32 << 8),
         );
         brg.write::<u32>(
             regs::CSI_BRG_ENDIAN_MODE_OFFSET,
             u32::from(cfg.byte_swap_en),
         );
-        // The CSI peripheral controls the transfer (bit 17).
-        brg.write::<u32>(
-            regs::CSI_BRG_DMA_REQ_CFG_OFFSET,
-            cfg.burst.words() | (1u32 << 17),
-        );
+        brg.write::<u32>(regs::CSI_BRG_DMABLK_SIZE_OFFSET, tuning.dmablk_size);
+        // ESP-IDF keeps the bridge as flow controller (bit 17). Clearing it
+        // hands flow control to the DMA engine instead.
+        let mut req = tuning.bridge_burst_len;
+        if !tuning.dma_flow_ctrl {
+            req |= 1u32 << 17;
+        }
+        if tuning.upd_by_blk {
+            req |= regs::CSI_BRG_DMA_CFG_UPD_BY_BLK;
+        }
+        brg.write::<u32>(regs::CSI_BRG_DMA_REQ_CFG_OFFSET, req);
         brg.write::<u32>(regs::CSI_BRG_INT_CLR_OFFSET, 0xffff_ffff);
         brg.write::<u32>(regs::CSI_BRG_HOST_CTRL_OFFSET, 0x3);
     }
@@ -318,18 +466,15 @@ impl<'a> CsiCamera<'a> {
         }
 
         let clkrst = periph.window(regs::HP_SYS_CLKRST_BASE, regs::HP_SYS_CLKRST_SIZE);
-        // ESP-IDF isp_ll_select_clk_source: selector 2 is PLL160.
-        // This is the value programmed by the Slien GC4023 driver.
-        const PLL160: u32 = 2 << regs::HP_SYS_CLKRST_ISP_CLK_SRC_SEL_SHIFT;
-        // Selector 2 is the 240 MHz reference. Keep both the 240 MHz and the
-        // 160 MHz references ungated so the mux always has a live source.
+        // ESP-IDF `isp_ll_select_clk_source`: selector 0 = XTAL, 1 = PLL160,
+        // 2 = PLL240. This is the value programmed by the Slien GC4023 driver.
+        const PLL240: u32 = 2 << regs::HP_SYS_CLKRST_ISP_CLK_SRC_SEL_SHIFT;
+        // Keep the 240 MHz reference ungated so the mux has a live source.
         let gate1 = regs::HP_SYS_CLKRST_REF_CLK_CTRL1_OFFSET;
         clkrst.write(
             gate1,
             clkrst.read::<u32>(gate1) | regs::HP_SYS_CLKRST_REF_240M_CLK_EN,
         );
-        let gate2 = regs::HP_SYS_CLKRST_REF_CLK_CTRL2_OFFSET;
-        clkrst.write(gate2, clkrst.read::<u32>(gate2) | 1u32);
         let ctrl26 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL26_OFFSET);
         clkrst.write::<u32>(
             regs::HP_SYS_CLKRST_PERI_CLK_CTRL26_OFFSET,
@@ -339,13 +484,13 @@ impl<'a> CsiCamera<'a> {
             & !regs::HP_SYS_CLKRST_ISP_CLK_SRC_SEL_MASK;
         clkrst.write::<u32>(
             regs::HP_SYS_CLKRST_PERI_CLK_CTRL25_OFFSET,
-            ctrl25 | PLL160 | regs::HP_SYS_CLKRST_ISP_CLK_EN,
+            ctrl25 | PLL240 | regs::HP_SYS_CLKRST_ISP_CLK_EN,
         );
 
         let ctrl25 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL25_OFFSET);
         let ctrl26 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL26_OFFSET);
         let mask = regs::HP_SYS_CLKRST_ISP_CLK_SRC_SEL_MASK | regs::HP_SYS_CLKRST_ISP_CLK_EN;
-        if ctrl25 & mask != PLL160 | regs::HP_SYS_CLKRST_ISP_CLK_EN
+        if ctrl25 & mask != PLL240 | regs::HP_SYS_CLKRST_ISP_CLK_EN
             || ctrl26 & regs::HP_SYS_CLKRST_ISP_CLK_DIV_NUM_MASK != 0
         {
             return Err(CsiCameraError::ClockReadback { ctrl25, ctrl26 });
@@ -371,7 +516,7 @@ impl<'a> CsiCamera<'a> {
         Ok(())
     }
 
-    fn init_dw_gdma_ch2(periph: &Peripherals, burst: CaptureBurst) {
+    fn init_dw_gdma_ch2(periph: &Peripherals, _tuning: Tuning) {
         let dma = periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
         let cfg0 = dma.read::<u32>(regs::DW_GDMA_CFG0_OFFSET);
         if (cfg0 & regs::DW_GDMA_CFG0_DMAC_EN) == 0 {
@@ -380,38 +525,53 @@ impl<'a> CsiCamera<'a> {
                 regs::DW_GDMA_CFG0_DMAC_EN | regs::DW_GDMA_CFG0_INT_EN,
             );
         }
-
-        // Disable CH2 if previously active, then program contiguous P2M_SRC mode.
+        // Disable CH2; arm_buffer programs the full transfer on every arm,
+        // matching `dw_gdma_channel_config_transfer` in ESP-IDF.
         dma.write::<u32>(regs::DW_GDMA_CHEN0_OFFSET, regs::DW_GDMA_CHEN0_CH2_EN_WE);
+        dma.write::<u32>(regs::DW_GDMA_CH2_INTSTATUS_ENABLE0_OFFSET, 0xffff_ffff);
+        dma.write::<u32>(regs::DW_GDMA_CH2_INTCLEAR0_OFFSET, 0xffff_ffff);
+    }
+
+    fn configure(&self, dma: &MmioRaw, dst_phys: u32) {
+        let tuning = self.tuning;
         // Contiguous src & dst (`src_multblk_type = 0`, `dst_multblk_type = 0`).
         dma.write::<u32>(regs::DW_GDMA_CH2_CFG0_OFFSET, 0);
-        // `tt_fc = 4` (P2M_SRC), `hs_sel_src = 0` (HW), `hs_sel_dst = 0` (HW),
-        // `src_per = 1` (CSI), `ch_prior = 1`, `src_osr_lmt = 4` (5), `dst_osr_lmt = 4` (5).
-        let cfg1 = 4u32 | (1u32 << 7) | (1u32 << 17) | (4u32 << 23) | (4u32 << 27);
+        // `tt_fc = 4` (P2M_SRC, bridge flow controller) or `2` (P2M_DMAC, DMA
+        // flow controller), hardware handshakes on both ends, `src_per = 1`
+        // (CSI), `ch_prior = 1`, OSR limit 5 on both sides.
+        let tt_fc = if tuning.dma_flow_ctrl { 2u32 } else { 4u32 };
+        let cfg1 = tt_fc | (1u32 << 7) | (1u32 << 17) | (4u32 << 23) | (4u32 << 27);
         dma.write::<u32>(regs::DW_GDMA_CH2_CFG1_OFFSET, cfg1);
 
         // `sms = 0` (CSI bridge), `dms = 1` (memory), `sinc = 1` (fixed), `dinc = 0` (incr),
-        // `src_tr_width = 3` (64-bit), `dst_tr_width = 3` (64-bit),
-        let msize = burst.msize();
+        // `src_tr_width = 3` (64-bit), `dst_tr_width = 3` (64-bit).
+        let msize = tuning.gdma_msize;
         let ctl0 =
             (1u32 << 2) | (1u32 << 4) | (3u32 << 8) | (3u32 << 11) | (msize << 14) | (msize << 18);
         dma.write::<u32>(regs::DW_GDMA_CH2_CTL0_OFFSET, ctl0);
 
-        // `arlen_en = 1`, `arlen = 16`, `awlen_en = 1`, `awlen = 16`, `ioc_blktfr = 1`.
-        let ctl1 = (1u32 << 6) | (16u32 << 7) | (1u32 << 15) | (16u32 << 16) | (1u32 << 26);
+        // `arlen_en = 1`, `arlen = 16`, `awlen_en = 1`, `awlen = 16`.
+        // ESP-IDF never sets `ioc_blktfr` (bit 26) for contiguous transfers.
+        let mut ctl1 = (1u32 << 6) | (16u32 << 7) | (1u32 << 15) | (16u32 << 16);
+        if tuning.ct1_ioc {
+            ctl1 |= 1u32 << 26;
+        }
         dma.write::<u32>(regs::DW_GDMA_CH2_CTL1_OFFSET, ctl1);
 
         dma.write::<u32>(regs::DW_GDMA_CH2_SAR0_OFFSET, regs::MIPI_CSI_BRG_MEM_BASE);
         dma.write::<u32>(regs::DW_GDMA_CH2_SAR1_OFFSET, 0);
-        // Match ESP-IDF's CSI source status address for the peripheral flow controller.
-        dma.write::<u32>(
-            regs::DW_GDMA_CH2_SSTATAR0_OFFSET,
-            regs::MIPI_CSI_BRG_MEM_BASE,
-        );
+        dma.write::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET, dst_phys);
         dma.write::<u32>(regs::DW_GDMA_CH2_DAR1_OFFSET, 0);
+        dma.write::<u32>(regs::DW_GDMA_CH2_BLOCK_TS0_OFFSET, self.transfer_qwords - 1);
+        let sstatar = if tuning.status_fetch {
+            regs::MIPI_CSI_BRG_MEM_BASE
+        } else {
+            0
+        };
+        dma.write::<u32>(regs::DW_GDMA_CH2_SSTATAR0_OFFSET, sstatar);
+        dma.write::<u32>(regs::DW_GDMA_CH2_DSTATAR0_OFFSET, 0);
         dma.write::<u32>(regs::DW_GDMA_CH2_LLP0_OFFSET, 0);
         dma.write::<u32>(regs::DW_GDMA_CH2_LLP1_OFFSET, 0);
-        dma.write::<u32>(regs::DW_GDMA_CH2_INTSTATUS_ENABLE0_OFFSET, 0xffff_ffff);
         dma.write::<u32>(regs::DW_GDMA_CH2_INTCLEAR0_OFFSET, 0xffff_ffff);
     }
 
@@ -436,11 +596,9 @@ impl<'a> CsiCamera<'a> {
             return Err(CsiCameraError::InvalidBuffer);
         }
         let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
-        dma.write::<u32>(regs::DW_GDMA_CH2_INTCLEAR0_OFFSET, 0xffff_ffff);
-        dma.write::<u32>(regs::DW_GDMA_CH2_SAR0_OFFSET, regs::MIPI_CSI_BRG_MEM_BASE);
+        dma.write::<u32>(regs::DW_GDMA_CHEN0_OFFSET, regs::DW_GDMA_CHEN0_CH2_EN_WE);
         self.destination.set(dst_phys as u32);
-        dma.write::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET, dst_phys as u32);
-        dma.write::<u32>(regs::DW_GDMA_CH2_BLOCK_TS0_OFFSET, self.transfer_qwords - 1);
+        self.configure(&dma, dst_phys as u32);
         fence(Ordering::SeqCst);
         dma.write::<u32>(
             regs::DW_GDMA_CHEN0_OFFSET,
@@ -454,6 +612,122 @@ impl<'a> CsiCamera<'a> {
         let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
         dma.read::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET)
             .wrapping_sub(self.destination.get())
+    }
+
+    /// Samples the pipeline and clears the CSI bridge interrupts, so a repeated
+    /// sample shows whether the bridge keeps discarding or stalls for good.
+    pub fn status(&self) -> CaptureStatus {
+        let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+        let brg = self.periph.window(regs::CSI_BRG_BASE, regs::CSI_BRG_SIZE);
+        let host = self.periph.window(regs::CSI_HOST_BASE, regs::CSI_HOST_SIZE);
+        let flow = brg.read::<u32>(regs::CSI_BRG_BUF_FLOW_CTL_OFFSET);
+        let bridge = brg.read::<u32>(regs::CSI_BRG_INT_RAW_OFFSET);
+        brg.write::<u32>(regs::CSI_BRG_INT_CLR_OFFSET, 0xffff_ffff);
+        let isp = if self.isp_enable {
+            let isp = self.periph.window(regs::ISP_BASE, regs::ISP_SIZE);
+            let raw = isp.read::<u32>(regs::ISP_INT_RAW_OFFSET);
+            if raw != 0 {
+                isp.write::<u32>(regs::ISP_INT_CLR_OFFSET, raw);
+            }
+            raw
+        } else {
+            0
+        };
+        CaptureStatus {
+            bridge,
+            fifo_depth: (flow >> 16) & 0x3fff,
+            bridge_afull: flow & 0x3fff,
+            dst_delta: self.progress(),
+            isp,
+            dma: dma.read::<u32>(regs::DW_GDMA_CH2_INTSTATUS0_OFFSET),
+            dma_fifo: dma.read::<u32>(regs::DW_GDMA_CH2_STATUS1_OFFSET) & 0x7fff,
+            host: host.read::<u32>(regs::CSI_HOST_INT_MAIN),
+            frame_crc: host.read::<u32>(regs::CSI_HOST_FRAME_CRC),
+            payload_crc: host.read::<u32>(regs::CSI_HOST_PAYLOAD_CRC),
+            channels: dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET),
+            beats: dma.read::<u32>(regs::DW_GDMA_CH2_STATUS0_OFFSET) & 0x003f_ffff,
+        }
+    }
+
+    /// Address of the buffer the capture DMA is currently filling.
+    pub fn destination_address(&self) -> usize {
+        self.destination.get() as usize
+    }
+
+    /// Read back every register the capture path depends on, so a stall can be
+    /// attributed to one stage. Bridge and ISP flags are cleared after reading.
+    pub fn dump(&self) -> CaptureDump {
+        let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+        let brg = self
+            .periph
+            .window(regs::CSI_BRG_BASE, regs::CSI_BRG_SIZE);
+        let clkrst = self
+            .periph
+            .window(regs::HP_SYS_CLKRST_BASE, regs::HP_SYS_CLKRST_SIZE);
+        let rd = |offset: usize| dma.read::<u32>(offset);
+        let rb = |offset: usize| brg.read::<u32>(offset);
+        let brg_int_raw = rb(regs::CSI_BRG_INT_RAW_OFFSET);
+        brg.write::<u32>(regs::CSI_BRG_INT_CLR_OFFSET, 0xffff_ffff);
+        let isp = self
+            .isp_enable
+            .then(|| self.periph.window(regs::ISP_BASE, regs::ISP_SIZE));
+        let isp_int_raw = match isp {
+            Some(ref isp) => isp.read::<u32>(regs::ISP_INT_RAW_OFFSET),
+            None => 0,
+        };
+        if let Some(ref isp) = isp {
+            if isp_int_raw != 0 {
+                isp.write::<u32>(regs::ISP_INT_CLR_OFFSET, isp_int_raw);
+            }
+        }
+        let ri = |offset: usize| match isp {
+            Some(ref isp) => isp.read::<u32>(offset),
+            None => 0,
+        };
+        CaptureDump {
+            gdma_reset0: rd(regs::DW_GDMA_RESET0_OFFSET),
+            gdma_cfg0: rd(regs::DW_GDMA_CFG0_OFFSET),
+            gdma_chen0: rd(regs::DW_GDMA_CHEN0_OFFSET),
+            gdma_intstatus0: rd(regs::DW_GDMA_INTSTATUS0_OFFSET),
+            gdma_common_int: rd(regs::DW_GDMA_COMMONREG_INTSTATUS0_OFFSET),
+            ch2_sar0: rd(regs::DW_GDMA_CH2_SAR0_OFFSET),
+            ch2_dar0: rd(regs::DW_GDMA_CH2_DAR0_OFFSET),
+            ch2_block_ts: rd(regs::DW_GDMA_CH2_BLOCK_TS0_OFFSET),
+            ch2_llp0: rd(regs::DW_GDMA_CH2_LLP0_OFFSET),
+            ch2_ctl0: rd(regs::DW_GDMA_CH2_CTL0_OFFSET),
+            ch2_ctl1: rd(regs::DW_GDMA_CH2_CTL1_OFFSET),
+            ch2_cfg0: rd(regs::DW_GDMA_CH2_CFG0_OFFSET),
+            ch2_cfg1: rd(regs::DW_GDMA_CH2_CFG1_OFFSET),
+            ch2_status0: rd(regs::DW_GDMA_CH2_STATUS0_OFFSET),
+            ch2_status1: rd(regs::DW_GDMA_CH2_STATUS1_OFFSET),
+            ch2_sstat: rd(regs::DW_GDMA_CH2_SSTAT0_OFFSET),
+            ch2_dstat: rd(regs::DW_GDMA_CH2_DSTAT0_OFFSET),
+            ch2_sstatar0: rd(regs::DW_GDMA_CH2_SSTATAR0_OFFSET),
+            ch2_dstatar0: rd(regs::DW_GDMA_CH2_DSTATAR0_OFFSET),
+            ch2_intstatus_enable0: rd(regs::DW_GDMA_CH2_INTSTATUS_ENABLE0_OFFSET),
+            ch2_intsignal_enable0: rd(regs::DW_GDMA_CH2_INTSIGNAL_ENABLE0_OFFSET),
+            ch2_intstatus0: rd(regs::DW_GDMA_CH2_INTSTATUS0_OFFSET),
+            ch2_intstatus1: rd(regs::DW_GDMA_CH2_INTSTATUS1_OFFSET),
+            brg_clk_en: rb(regs::CSI_BRG_CLK_EN_OFFSET),
+            brg_csi_en: rb(regs::CSI_BRG_CSI_EN_OFFSET),
+            brg_dma_req_cfg: rb(regs::CSI_BRG_DMA_REQ_CFG_OFFSET),
+            brg_dma_req_interval: rb(regs::CSI_BRG_DMA_REQ_INTERVAL_OFFSET),
+            brg_buf_flow_ctl: rb(regs::CSI_BRG_BUF_FLOW_CTL_OFFSET),
+            brg_data_type_cfg: rb(regs::CSI_BRG_DATA_TYPE_CFG_OFFSET),
+            brg_frame_cfg: rb(regs::CSI_BRG_FRAME_CFG_OFFSET),
+            brg_dmablk_size: rb(regs::CSI_BRG_DMABLK_SIZE_OFFSET),
+            brg_host_ctrl: rb(regs::CSI_BRG_HOST_CTRL_OFFSET),
+            brg_host_cm_ctrl: rb(regs::CSI_BRG_HOST_CM_CTRL_OFFSET),
+            brg_int_ena: rb(regs::CSI_BRG_INT_ENA_OFFSET),
+            brg_int_raw,
+            isp_cntl: ri(regs::ISP_CNTL_OFFSET),
+            isp_frame_cfg: ri(regs::ISP_FRAME_CFG_OFFSET),
+            isp_clk_en: ri(regs::ISP_CLK_EN_OFFSET),
+            isp_int_raw,
+            isp_int_ena: ri(regs::ISP_INT_ENA_OFFSET),
+            clk_ctrl25: clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL25_OFFSET),
+            clk_ctrl26: clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL26_OFFSET),
+        }
     }
 
     /// Returns true on either single-block completion flag. The controller
@@ -656,7 +930,7 @@ fn frame_ready(
     transferred: u32,
     expected: u32,
 ) -> Result<bool, CsiCameraError> {
-    const ERRORS: u32 = (0x1ff << 5) | (1 << 31);
+    const ERRORS: u32 = (0x3ff << 5) | (0x3f << 16) | (1 << 25) | (1 << 31);
     if status & ERRORS != 0 {
         return Err(CsiCameraError::DmaError(status));
     }
@@ -669,8 +943,9 @@ mod tests {
 
     #[test]
     fn capture_burst_matches_bridge() {
-        assert_eq!(CaptureBurst::Normal.msize(), 8);
-        assert_eq!(CaptureBurst::Short.msize(), 6);
+        assert_eq!(CaptureBurst::Normal.words(), 512);
+        assert_eq!(CaptureBurst::Short.words(), 128);
+        assert_eq!(CaptureBurst::Preview.words(), 64);
         assert_eq!(
             CaptureMode::Full.frame_bytes() % (CaptureBurst::Short.words() as usize * 8),
             0
@@ -695,7 +970,6 @@ mod tests {
             assert_eq!((ctrl >> 25) & 3, 1);
             assert_eq!(ctrl >> 29, if mode == CaptureMode::Bayer { 0 } else { 4 });
         }
-        assert_eq!(CaptureBurst::Preview.msize(), 5);
     }
 
     #[test]

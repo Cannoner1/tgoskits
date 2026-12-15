@@ -17,7 +17,7 @@ mod runtime;
 mod smp;
 mod sync;
 mod uart;
-pub use clock::camera_clock_info;
+pub use clock::{boost_cpu_clock, camera_clock_info};
 pub use kernel_boot::*;
 pub use psram::{PsramError, PsramInfo, init_ramfs_psram};
 pub use uart::write_bytes;
