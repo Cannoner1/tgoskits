@@ -41,6 +41,9 @@ pub(super) unsafe fn draw(mode: CaptureMode, input: *const u16, output: *mut u16
             CaptureMode::Full => render::<1920, 1080, false>(input, output),
             CaptureMode::Preview => render::<640, 360, false>(input, output),
             CaptureMode::Bayer => render::<640, 360, true>(input, output),
+            // Packed RAW10 has no RGB565 view yet. The raw mode only proves
+            // that the bridge and DMA deliver a frame.
+            CaptureMode::Raw => {}
         }
     }
 }

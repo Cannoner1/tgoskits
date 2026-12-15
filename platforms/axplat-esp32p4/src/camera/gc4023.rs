@@ -64,6 +64,29 @@ impl From<LpI2cError> for Gc4023Error {
     }
 }
 
+/// Identity, output window and frame timing read back from the sensor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gc4023Info {
+    /// `0x03f0`/`0x03f1`, expected to be `0x4023`.
+    pub chip_id: u16,
+    /// Output width in pixels (`0x0094`/`0x0095`).
+    pub width: u16,
+    /// Output height in rows (`0x0096`/`0x0097`).
+    pub height: u16,
+    /// First output row (`0x0098`/`0x0099`).
+    pub row: u16,
+    /// First output column (`0x009a`/`0x009b`).
+    pub col: u16,
+    /// Line length in sensor clock periods (`0x0342`/`0x0343`).
+    pub line_length: u16,
+    /// Frame length in lines (`0x0340`/`0x0341`).
+    pub frame_length: u16,
+    /// `0x0113`, `2` selects 10-bit RAW output.
+    pub data_type: u8,
+    /// Whether `0x0100` has the streaming bit set.
+    pub streaming: bool,
+}
+
 /// Centered `1920x1080` crop @ 25fps RAW10 over 2-lane MIPI CSI (720 Mbps/lane, 24 MHz XCLK).
 const GC4023_1920X1080_25FPS_REGS: &[(u16, u8)] = &[
     (0x03fe, 0xf0),
@@ -244,6 +267,38 @@ const GC4023_1920X1080_25FPS_REGS: &[(u16, u8)] = &[
 pub struct Gc4023;
 
 impl Gc4023 {
+    /// Resets the sensor and reads back its identity, output window and frame
+    /// timing. No register table is written, so every value is the sensor's
+    /// own power-on default.
+    pub fn probe(
+        periph: &Peripherals,
+        sccb: &LpI2cMaster<'_>,
+        reset_pin: u8,
+    ) -> Result<Gc4023Info, Gc4023Error> {
+        periph.gpio_configure_output(reset_pin, false);
+        periph.systimer_delay_ms(5);
+        periph.gpio_set_level(reset_pin, true);
+        periph.systimer_delay_ms(10);
+
+        let pair = |hi: u16, lo: u16| -> Result<u16, Gc4023Error> {
+            let high = sccb.read_reg16(GC4023_SCCB_ADDR, hi)?;
+            let low = sccb.read_reg16(GC4023_SCCB_ADDR, lo)?;
+            Ok(((high as u16) << 8) | low as u16)
+        };
+
+        Ok(Gc4023Info {
+            chip_id: pair(GC4023_REG_CHIP_ID_H, GC4023_REG_CHIP_ID_L)?,
+            width: pair(0x0094, 0x0095)?,
+            height: pair(0x0096, 0x0097)?,
+            row: pair(0x0098, 0x0099)?,
+            col: pair(0x009a, 0x009b)?,
+            line_length: pair(0x0342, 0x0343)?,
+            frame_length: pair(0x0340, 0x0341)?,
+            data_type: sccb.read_reg16(GC4023_SCCB_ADDR, 0x0113)?,
+            streaming: sccb.read_reg16(GC4023_SCCB_ADDR, GC4023_REG_STREAM_CTRL)? & 1 != 0,
+        })
+    }
+
     /// Resets GC4023 on `reset_pin`, verifies chip ID (`0x4023`), and uploads the
     /// RAW10 table and selected output window with streaming initially paused.
     pub fn init(

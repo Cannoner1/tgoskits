@@ -186,6 +186,33 @@ impl<'a> LpI2cMaster<'a> {
         Err(LpI2cError::Timeout)
     }
 
+    /// Sends `START + addr7(W) + STOP` and reports whether a device acknowledged.
+    /// Returns `Ok(false)` for an unpopulated address instead of an error.
+    pub fn probe_addr(&self, addr7: u8) -> Result<bool, LpI2cError> {
+        let i2c = self.periph.window(regs::LP_I2C_BASE, regs::LP_I2C_SIZE);
+        self.reset_fifos();
+
+        i2c.write::<u32>(regs::LP_I2C_DATA_OFFSET, (addr7 as u32) << 1);
+        i2c.write::<u32>(
+            regs::LP_I2C_COMD0_OFFSET,
+            cmd_word(LP_I2C_CMD_RSTART, 0, false, false),
+        );
+        i2c.write::<u32>(
+            regs::LP_I2C_COMD0_OFFSET + 4,
+            cmd_word(LP_I2C_CMD_WRITE, 1, true, false),
+        );
+        i2c.write::<u32>(
+            regs::LP_I2C_COMD0_OFFSET + 8,
+            cmd_word(LP_I2C_CMD_STOP, 0, false, false),
+        );
+
+        match self.clear_and_start() {
+            Ok(()) => Ok(true),
+            Err(LpI2cError::Nack) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Writes a single byte `val` to a 16-bit big-endian register `reg` on `addr7`.
     pub fn write_reg16(&self, addr7: u8, reg: u16, val: u8) -> Result<(), LpI2cError> {
         let i2c = self.periph.window(regs::LP_I2C_BASE, regs::LP_I2C_SIZE);

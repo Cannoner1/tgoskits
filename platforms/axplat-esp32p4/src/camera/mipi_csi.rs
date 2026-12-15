@@ -17,12 +17,16 @@ pub enum CaptureMode {
     Preview,
     /// Reduce traffic again by doing Bayer conversion on CPU0.
     Bayer,
+    /// ISP switched off: CSI host -> CSI bridge -> DW-GDMA, packed RAW10.
+    /// This is ESP-IDF's `esp_cam_ctlr_csi` path and isolates the bridge/DMA
+    /// pair from the ISP hand-off.
+    Raw,
 }
 
 impl CaptureMode {
     pub(super) const fn window(self) -> Window {
         match self {
-            Self::Full => Window::FULL,
+            Self::Full | Self::Raw => Window::FULL,
             Self::Preview | Self::Bayer => Window::PREVIEW,
         }
     }
@@ -35,7 +39,21 @@ impl CaptureMode {
 
     pub(super) const fn frame_bytes(self) -> usize {
         let (width, height) = self.dimensions();
-        width as usize * height as usize * if matches!(self, Self::Bayer) { 1 } else { 2 }
+        let bits_per_pixel = match self {
+            Self::Bayer => 8,
+            Self::Raw => 10,
+            Self::Full | Self::Preview => 16,
+        };
+        width as usize * height as usize * bits_per_pixel / 8
+    }
+
+    /// Lower bound of the bridge pixel filter. The ISP modes keep embedded
+    /// metadata (`0x12`) out; the raw path copies ESP-IDF's CSI controller.
+    const fn data_type_min(self) -> u32 {
+        match self {
+            Self::Raw => 0x12,
+            Self::Full | Self::Preview | Self::Bayer => 0x18,
+        }
     }
 }
 
@@ -74,7 +92,6 @@ pub struct CsiCameraConfig {
     pub lane_bit_rate_mbps: u32,
     /// `0=BGGR`, `1=GBRG`, `2=GRBG`, `3=RGGB`.
     pub bayer_order: u32,
-    pub has_line_sync: bool,
     pub byte_swap_en: bool,
 }
 
@@ -94,8 +111,8 @@ impl CaptureBurst {
     /// Slien uses 512 words for native 1080p. Use shorter requests on retries.
     pub const fn for_capture(mode: CaptureMode, clock: SensorClock) -> Self {
         match (mode, clock) {
-            (CaptureMode::Full, SensorClock::Native) => Self::Normal,
-            (CaptureMode::Full, SensorClock::Half) => Self::Short,
+            (CaptureMode::Full | CaptureMode::Raw, SensorClock::Native) => Self::Normal,
+            (CaptureMode::Full | CaptureMode::Raw, SensorClock::Half) => Self::Short,
             _ => Self::Preview,
         }
     }
@@ -126,22 +143,19 @@ impl CsiCameraConfig {
             data_lanes: 2,
             lane_bit_rate_mbps: clock.lane_mbps(),
             bayer_order: 3, // COLOR_RAW_ELEMENT_ORDER_RGGB
-            has_line_sync: false,
             byte_swap_en: false,
         }
     }
 
-    // The CSI bridge and ISP must agree on the presence of line packets.
+    // The CSI host always prefixes every line with hsync words, so the bridge
+    // must strip them (`has_hsync_e`) and the ISP then sees plain lines.
     // The bridge uses actual dimensions and ISP uses dimensions minus one.
     fn bridge_frame(&self) -> u32 {
-        self.height | (self.width << 12) | (u32::from(self.has_line_sync) << 24)
+        self.height | (self.width << 12) | (1 << 24)
     }
 
     fn isp_frame(&self) -> u32 {
-        (self.height - 1)
-            | ((self.width - 1) << 12)
-            | ((self.bayer_order & 3) << 27)
-            | (u32::from(self.has_line_sync) * (3 << 29))
+        (self.height - 1) | ((self.width - 1) << 12) | ((self.bayer_order & 3) << 27)
     }
 }
 
@@ -163,6 +177,7 @@ pub struct CsiCamera<'a> {
     periph: &'a Peripherals,
     transfer_qwords: u32,
     destination: core::cell::Cell<u32>,
+    isp_enable: bool,
 }
 
 impl<'a> CsiCamera<'a> {
@@ -221,11 +236,12 @@ impl<'a> CsiCamera<'a> {
         // Configure CSI Bridge (before enabling it).
         Self::init_csi_bridge(periph, cfg);
 
-        // RAW10 in, either RGB565 or one Bayer byte per pixel out.
+        // RAW10 in, either RGB565, one Bayer byte per pixel, or packed RAW10 out.
         let camera = Self {
             periph,
             transfer_qwords: (cfg.mode.frame_bytes() / 8) as u32,
             destination: core::cell::Cell::new(0),
+            isp_enable: !matches!(cfg.mode, CaptureMode::Raw),
         };
         if let Err(error) = Self::init_isp(periph, cfg) {
             camera.stop();
@@ -275,8 +291,12 @@ impl<'a> CsiCamera<'a> {
         brg.write::<u32>(regs::CSI_BRG_CSI_EN_OFFSET, 0);
         brg.write::<u32>(regs::CSI_BRG_FRAME_CFG_OFFSET, cfg.bridge_frame());
         brg.write::<u32>(regs::CSI_BRG_BUF_FLOW_CTL_OFFSET, 960);
-        // Keep embedded metadata (0x12) out of the pixel path. RAW10 is 0x2b.
-        brg.write::<u32>(regs::CSI_BRG_DATA_TYPE_CFG_OFFSET, 0x18 | (0x2fu32 << 8));
+        // Pixel filter range: RAW10 (`0x2b`) always passes. The lower bound
+        // depends on the mode, see `CaptureMode::data_type_min`.
+        brg.write::<u32>(
+            regs::CSI_BRG_DATA_TYPE_CFG_OFFSET,
+            cfg.mode.data_type_min() | (0x2fu32 << 8),
+        );
         brg.write::<u32>(
             regs::CSI_BRG_ENDIAN_MODE_OFFSET,
             u32::from(cfg.byte_swap_en),
@@ -291,12 +311,25 @@ impl<'a> CsiCamera<'a> {
     }
 
     fn init_isp(periph: &Peripherals, cfg: &CsiCameraConfig) -> Result<(), CsiCameraError> {
+        if matches!(cfg.mode, CaptureMode::Raw) {
+            // ESP-IDF's CSI-only driver never touches the ISP. Its register bus
+            // clock stays gated, so any access here would fault.
+            return Ok(());
+        }
+
         let clkrst = periph.window(regs::HP_SYS_CLKRST_BASE, regs::HP_SYS_CLKRST_SIZE);
         // ESP-IDF isp_ll_select_clk_source: selector 2 is PLL160.
         // This is the value programmed by the Slien GC4023 driver.
         const PLL160: u32 = 2 << regs::HP_SYS_CLKRST_ISP_CLK_SRC_SEL_SHIFT;
-        let gate = regs::HP_SYS_CLKRST_REF_CLK_CTRL2_OFFSET;
-        clkrst.write(gate, clkrst.read::<u32>(gate) | 1u32);
+        // Selector 2 is the 240 MHz reference. Keep both the 240 MHz and the
+        // 160 MHz references ungated so the mux always has a live source.
+        let gate1 = regs::HP_SYS_CLKRST_REF_CLK_CTRL1_OFFSET;
+        clkrst.write(
+            gate1,
+            clkrst.read::<u32>(gate1) | regs::HP_SYS_CLKRST_REF_240M_CLK_EN,
+        );
+        let gate2 = regs::HP_SYS_CLKRST_REF_CLK_CTRL2_OFFSET;
+        clkrst.write(gate2, clkrst.read::<u32>(gate2) | 1u32);
         let ctrl26 = clkrst.read::<u32>(regs::HP_SYS_CLKRST_PERI_CLK_CTRL26_OFFSET);
         clkrst.write::<u32>(
             regs::HP_SYS_CLKRST_PERI_CLK_CTRL26_OFFSET,
@@ -318,8 +351,8 @@ impl<'a> CsiCamera<'a> {
             return Err(CsiCameraError::ClockReadback { ctrl25, ctrl26 });
         }
 
-        let isp = periph.window(regs::ISP_BASE, regs::ISP_SIZE);
         // Clear control and mask interrupts (`isp_ll_init`).
+        let isp = periph.window(regs::ISP_BASE, regs::ISP_SIZE);
         isp.write::<u32>(regs::ISP_CNTL_OFFSET, 0);
         isp.write::<u32>(regs::ISP_INT_CLR_OFFSET, 0xffff_ffff);
         isp.write::<u32>(regs::ISP_INT_ENA_OFFSET, 0);
@@ -386,9 +419,11 @@ impl<'a> CsiCamera<'a> {
     pub fn start(&self, initial_dst_phys: usize) -> Result<(), CsiCameraError> {
         self.arm_buffer(initial_dst_phys)?;
 
-        let isp = self.periph.window(regs::ISP_BASE, regs::ISP_SIZE);
-        let cntl = isp.read::<u32>(regs::ISP_CNTL_OFFSET);
-        isp.write::<u32>(regs::ISP_CNTL_OFFSET, cntl | (1u32 << 1)); // ISP_EN
+        if self.isp_enable {
+            let isp = self.periph.window(regs::ISP_BASE, regs::ISP_SIZE);
+            let cntl = isp.read::<u32>(regs::ISP_CNTL_OFFSET);
+            isp.write::<u32>(regs::ISP_CNTL_OFFSET, cntl | (1u32 << 1)); // ISP_EN
+        }
 
         let brg = self.periph.window(regs::CSI_BRG_BASE, regs::CSI_BRG_SIZE);
         brg.write::<u32>(regs::CSI_BRG_CSI_EN_OFFSET, 1); // CSI_BRG_EN
@@ -414,6 +449,13 @@ impl<'a> CsiCamera<'a> {
         Ok(())
     }
 
+    /// Bytes the capture DMA has written into the armed buffer so far.
+    pub fn progress(&self) -> u32 {
+        let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+        dma.read::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET)
+            .wrapping_sub(self.destination.get())
+    }
+
     /// Returns true on either single-block completion flag. The controller
     /// may also retire CH2 between the two register reads. In that case
     /// require a complete transfer count before handing memory to the CPU.
@@ -437,10 +479,18 @@ impl<'a> CsiCamera<'a> {
     /// Snapshot before stopping capture, since stop clears hardware evidence.
     pub(super) fn timeout(&self) -> super::Error {
         let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
-        let isp = self.periph.window(regs::ISP_BASE, regs::ISP_SIZE);
         let brg = self.periph.window(regs::CSI_BRG_BASE, regs::CSI_BRG_SIZE);
         let host = self.periph.window(regs::CSI_HOST_BASE, regs::CSI_HOST_SIZE);
+        // The raw path leaves the ISP register bus gated, so reading it faults.
+        let isp = self
+            .isp_enable
+            .then(|| self.periph.window(regs::ISP_BASE, regs::ISP_SIZE));
+        let isp_read = |offset: usize| match isp {
+            Some(ref isp) => isp.read::<u32>(offset),
+            None => 0,
+        };
         let dst = dma.read::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET);
+        let flow = brg.read::<u32>(regs::CSI_BRG_BUF_FLOW_CTL_OFFSET);
         super::Error::FrameTimeout {
             host: host.read::<u32>(regs::CSI_HOST_INT_MAIN),
             phy_fatal: host.read::<u32>(regs::CSI_HOST_PHY_FATAL),
@@ -448,15 +498,23 @@ impl<'a> CsiCamera<'a> {
             frame_crc: host.read::<u32>(regs::CSI_HOST_FRAME_CRC),
             payload_crc: host.read::<u32>(regs::CSI_HOST_PAYLOAD_CRC),
             bridge_frame: brg.read::<u32>(regs::CSI_BRG_FRAME_CFG_OFFSET),
-            isp_frame: isp.read::<u32>(regs::ISP_FRAME_CFG_OFFSET),
-            fifo_depth: (brg.read::<u32>(regs::CSI_BRG_BUF_FLOW_CTL_OFFSET) >> 16) & 0x3fff,
+            isp_frame: isp_read(regs::ISP_FRAME_CFG_OFFSET),
+            fifo_depth: (flow >> 16) & 0x3fff,
+            bridge_afull: flow & 0x3fff,
+            bridge_req: brg.read::<u32>(regs::CSI_BRG_DMA_REQ_CFG_OFFSET),
+            isp_cntl: isp_read(regs::ISP_CNTL_OFFSET),
+            isp_clk: isp_read(regs::ISP_CLK_EN_OFFSET),
             dst_delta: dst.wrapping_sub(self.destination.get()),
             bridge: brg.read::<u32>(regs::CSI_BRG_INT_RAW_OFFSET),
-            isp: isp.read::<u32>(regs::ISP_INT_RAW_OFFSET),
+            isp: isp_read(regs::ISP_INT_RAW_OFFSET),
             channels: dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET),
             dma: dma.read::<u32>(regs::DW_GDMA_CH2_INTSTATUS0_OFFSET),
             dma_fifo: dma.read::<u32>(regs::DW_GDMA_CH2_STATUS1_OFFSET) & 0x7fff,
             beats: dma.read::<u32>(regs::DW_GDMA_CH2_STATUS0_OFFSET) & 0x003f_ffff,
+            dma_src: dma.read::<u32>(regs::DW_GDMA_CH2_SAR0_OFFSET),
+            dma_block: dma.read::<u32>(regs::DW_GDMA_CH2_BLOCK_TS0_OFFSET),
+            dma_cfg1: dma.read::<u32>(regs::DW_GDMA_CH2_CFG1_OFFSET),
+            dma_ctl0: dma.read::<u32>(regs::DW_GDMA_CH2_CTL0_OFFSET),
             dst,
         }
     }
@@ -487,9 +545,11 @@ impl<'a> CsiCamera<'a> {
         }
         dma.write::<u32>(regs::DW_GDMA_CH2_INTCLEAR0_OFFSET, 0xffff_ffff);
 
-        let isp = self.periph.window(regs::ISP_BASE, regs::ISP_SIZE);
-        isp.write::<u32>(regs::ISP_CNTL_OFFSET, 0);
-        isp.write::<u32>(regs::ISP_CLK_EN_OFFSET, 0);
+        if self.isp_enable {
+            let isp = self.periph.window(regs::ISP_BASE, regs::ISP_SIZE);
+            isp.write::<u32>(regs::ISP_CNTL_OFFSET, 0);
+            isp.write::<u32>(regs::ISP_CLK_EN_OFFSET, 0);
+        }
 
         let host = self.periph.window(regs::CSI_HOST_BASE, regs::CSI_HOST_SIZE);
         host.write::<u32>(regs::CSI_HOST_CSI2_RESETN_OFFSET, 0);
@@ -521,6 +581,8 @@ const fn isp_control(mode: CaptureMode) -> u32 {
     // CSI input, RAW10. RAW8 output type is zero and needs no demosaic.
     let input = 1 | (1 << 25);
     match mode {
+        // The ISP stays in reset so the CSI host reaches the bridge directly.
+        CaptureMode::Raw => 0,
         CaptureMode::Bayer => input,
         // Demosaic, RGB to YUV and back, RGB565 output.
         CaptureMode::Full | CaptureMode::Preview => {
@@ -624,13 +686,10 @@ mod tests {
         ] {
             assert_eq!(mode.frame_bytes(), bytes);
             assert_eq!(bytes % (8 * CaptureBurst::Preview.words() as usize), 0);
-            let mut cfg = CsiCameraConfig::gc4023(mode, CaptureBurst::Short, SensorClock::Native);
+            let cfg = CsiCameraConfig::gc4023(mode, CaptureBurst::Short, SensorClock::Native);
             let (w, h) = mode.dimensions();
-            assert_eq!(cfg.bridge_frame(), u32::from(w) << 12 | u32::from(h));
+            assert_eq!(cfg.bridge_frame(), u32::from(w) << 12 | u32::from(h) | (1 << 24));
             assert_eq!(cfg.isp_frame() >> 29, 0);
-            cfg.has_line_sync = true;
-            assert_eq!(cfg.bridge_frame() >> 24, 1);
-            assert_eq!(cfg.isp_frame() >> 29, 3);
             let ctrl = isp_control(mode);
             assert_eq!(ctrl & (1 << 9), 0);
             assert_eq!((ctrl >> 25) & 3, 1);

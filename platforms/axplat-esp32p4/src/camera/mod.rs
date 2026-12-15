@@ -26,6 +26,8 @@ mod scale;
 
 pub use mipi_csi::{CaptureBurst, CaptureMode, SensorClock};
 pub use mipi_dsi::PanelProbe;
+pub use gc4023::Gc4023Info;
+pub use lp_i2c::LpI2cError;
 
 // Keep the RAMFS partition and LCD address stable across retries.
 const FRAME: usize = CaptureMode::Full.frame_bytes();
@@ -46,6 +48,12 @@ const _: () = {
             .frame_bytes()
             .is_multiple_of(cache::PSRAM_CACHE_ALIGNMENT)
     );
+    assert!(
+        CaptureMode::Raw
+            .frame_bytes()
+            .is_multiple_of(cache::PSRAM_CACHE_ALIGNMENT)
+    );
+    assert!(CaptureMode::Raw.frame_bytes() <= FRAME);
 };
 const XCLK: u8 = 21;
 const RESET: u8 = 11;
@@ -103,6 +111,14 @@ pub enum Error {
         isp_frame: u32,
         /// Remaining data in the CSI bridge buffer.
         fifo_depth: u32,
+        /// Almost-full threshold the bridge uses to raise a DMA request.
+        bridge_afull: u32,
+        /// Bridge DMA burst length and flow controller selection.
+        bridge_req: u32,
+        /// ISP control word, including the enabled pipeline stages.
+        isp_cntl: u32,
+        /// ISP clock gate register, including the per-stage force-on bits.
+        isp_clk: u32,
         /// Movement of the destination register in bytes since the last arm.
         dst_delta: u32,
         /// CSI bridge interrupt flags.
@@ -117,6 +133,14 @@ pub enum Error {
         dma_fifo: u32,
         /// Size of the last completed CH2 block in 64-bit transfers.
         beats: u32,
+        /// CH2 source address, expected to be the CSI bridge data port.
+        dma_src: u32,
+        /// CH2 block size minus one, in 64-bit transfers.
+        dma_block: u32,
+        /// CH2 transfer type, handshake peripheral and outstanding limits.
+        dma_cfg1: u32,
+        /// CH2 master ports, address modes, widths and burst sizes.
+        dma_ctl0: u32,
         /// Current DMA destination.
         dst: u32,
     },
@@ -338,9 +362,13 @@ impl Preview {
         }
     }
 
+    /// Bytes the capture DMA has written into the buffer it currently owns.
+    pub fn capture_progress(&self) -> u32 {
+        self.capture.as_ref().map_or(0, CsiCamera::progress)
+    }
+
     /// Publish one completed frame, or return false while DMA is running.
-    pub fn poll(&mut self) -> Result<bool, Error> {
-        let csi = self.capture.as_ref().expect("capture initialized by start");
+    pub fn poll(&mut self) -> Result<bool, Error> {        let csi = self.capture.as_ref().expect("capture initialized by start");
         if !csi.poll_frame_ready().map_err(Error::Capture)? {
             let elapsed = clic::counter().wrapping_sub(self.last_frame) & ((1u64 << 52) - 1);
             if elapsed >= 3 * 16_000_000 {
@@ -400,6 +428,51 @@ impl Drop for Preview {
         cache::fence();
         BUSY.store(false, Ordering::Release);
     }
+}
+
+/// Result of [`probe_sensor`].
+#[derive(Debug)]
+pub struct SensorProbe {
+    /// 7-bit addresses that acknowledged on the LP I2C bus, up to eight.
+    pub addresses: [u8; 8],
+    /// How many entries of `addresses` are valid.
+    pub address_count: usize,
+    /// GC4023 identity and window, or why the sensor could not be read.
+    pub sensor: Result<Gc4023Info, Gc4023Error>,
+}
+
+/// Powers the sensor, scans the LP I2C bus and reads the GC4023 identity
+/// without starting capture or touching the panel.
+pub fn probe_sensor() -> Result<SensorProbe, Error> {
+    if BUSY.swap(true, Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    let result = probe_sensor_inner();
+    HW.gpio_configure_output(RESET, false);
+    HW.configure_camera_xclk(XCLK, None);
+    BUSY.store(false, Ordering::Release);
+    result
+}
+
+fn probe_sensor_inner() -> Result<SensorProbe, Error> {
+    HW.configure_camera_xclk(XCLK, Some(SensorClock::Native));
+    HW.systimer_delay_ms(5);
+    let bus = LpI2cMaster::init(&HW, 9, 10).map_err(|e| Error::Sensor(e.into()))?;
+
+    let mut addresses = [0u8; 8];
+    let mut address_count = 0;
+    for addr in 0x08u8..=0x77 {
+        if bus.probe_addr(addr).unwrap_or(false) && address_count < addresses.len() {
+            addresses[address_count] = addr;
+            address_count += 1;
+        }
+    }
+
+    Ok(SensorProbe {
+        addresses,
+        address_count,
+        sensor: Gc4023::probe(&HW, &bus, RESET),
+    })
 }
 
 fn sync(start: usize, size: usize, writeback: bool) -> Result<(), Error> {
