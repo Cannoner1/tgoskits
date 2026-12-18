@@ -23,6 +23,7 @@ mod mipi_csi;
 mod mipi_dsi;
 mod regs;
 mod scale;
+pub mod terminal;
 
 pub use gc4023::Gc4023Info;
 pub use lp_i2c::LpI2cError;
@@ -391,7 +392,7 @@ impl Preview {
         session.mode = mode;
         let base = session.base;
         crate::uart::boot_trace(b"camera: sync buffers\r\n");
-        //清理缓存
+        // 清理缓存
         for addr in [base, base + FRAME] {
             sync(addr, mode.frame_bytes(), true)?; //清理采集缓冲区CACHE
         }
@@ -401,7 +402,7 @@ impl Preview {
             // Until teardown only CH3 writes this surface and CH1 reads it.
             sync(base + 2 * FRAME, DISPLAY, true)?;
         }
-        //配置 GPIO21 输出 24 MHz 的 XCLK 给传感器
+        // 配置 GPIO21 输出 24 MHz 的 XCLK 给传感器
         HW.configure_camera_xclk(XCLK, Some(clock));
         session.xclk = true;
         HW.systimer_delay_ms(5);

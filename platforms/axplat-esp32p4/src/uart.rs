@@ -39,6 +39,7 @@ pub(super) fn announce_boot() {
 /// Short progress messages before CPU1 starts, with local IRQs masked.
 #[inline(never)]
 pub(super) fn boot_trace(message: &[u8]) {
+    crate::camera::terminal::record(message);
     // No other writer is active. A busy UART must never block kernel entry.
     for &byte in message {
         if !(0..10_000).any(|_| !tx_fifo_full()) {
@@ -53,6 +54,7 @@ pub fn write_bytes(bytes: &[u8]) {
     // Bound how many polling writes can delay local RX and timer IRQs.
     for chunk in bytes.chunks(16) {
         TX_LOCK.with(|| {
+            crate::camera::terminal::record(chunk);
             for &byte in chunk {
                 while tx_fifo_full() {
                     spin_loop();

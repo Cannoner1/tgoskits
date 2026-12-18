@@ -4,7 +4,7 @@
 #[cfg(target_arch = "riscv32")]
 extern crate ax_std as std;
 #[cfg(target_arch = "riscv32")]
-use std::{print, println};
+use std::{os::arceos::modules::ax_hal::platform::camera::terminal::Terminal, print, println};
 
 #[cfg(all(feature = "arceos", not(target_arch = "riscv32")))]
 use ax_std as _;
@@ -31,6 +31,17 @@ fn path_to_str(path: &impl AsRef<std::ffi::OsStr>) -> &str {
 #[cfg(target_arch = "riscv32")]
 fn path_to_str(path: &str) -> &str {
     path
+}
+
+#[cfg(target_arch = "riscv32")]
+fn attach_terminal() -> Option<Terminal> {
+    match Terminal::attach() {
+        Ok(terminal) => Some(terminal),
+        Err(error) => {
+            println!("LCD unavailable, continuing on UART0: {error:?}");
+            None
+        }
+    }
 }
 
 fn print_prompt() {
@@ -95,10 +106,24 @@ fn run_shell(
     let mut cursor = 0;
     let mut discarded = false;
     let mut previous_cr = false;
+    #[cfg(target_arch = "riscv32")]
+    let mut terminal = attach_terminal();
+    #[cfg(target_arch = "riscv32")]
+    if terminal.is_some() {
+        println!("ST7102 terminal v20 | Ctrl-P/N scroll | Ctrl-L live");
+    }
     cmd::do_help("");
     print_prompt();
-
-    while let Some(event) = read_event() {
+    loop {
+        #[cfg(target_arch = "riscv32")]
+        if let Some(screen) = terminal.as_mut()
+            && let Err(error) = screen.flush()
+        {
+            terminal = None;
+            println!("LCD refresh failed, continuing on UART0: {error:?}");
+            print_prompt();
+        }
+        let Some(event) = read_event() else { break };
         #[cfg(not(target_arch = "riscv32"))]
         let KeyboardEvent::Byte(mut byte) = event;
         #[cfg(target_arch = "riscv32")]
@@ -109,6 +134,13 @@ fn run_shell(
                 continue;
             }
         };
+        #[cfg(target_arch = "riscv32")]
+        if terminal
+            .as_mut()
+            .is_some_and(|screen| screen.history_key(byte))
+        {
+            continue;
+        }
         if byte == LF && previous_cr {
             previous_cr = false;
             continue;
@@ -127,6 +159,8 @@ fn run_shell(
                         &buf[..cursor],
                         #[cfg(target_arch = "riscv32")]
                         input,
+                        #[cfg(target_arch = "riscv32")]
+                        &mut terminal,
                     );
                 }
                 cursor = 0;

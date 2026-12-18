@@ -333,6 +333,7 @@ pub fn run_cmd(
     line: &[u8],
     #[cfg(target_arch = "riscv32")]
     input: &std::os::arceos::modules::ax_runtime::console::TaskConsoleInput,
+    #[cfg(target_arch = "riscv32")] terminal: &mut Option<crate::Terminal>,
 ) {
     let Ok(line_str) = str::from_utf8(line) else {
         println!("Please enter a valid utf-8 string as the command.");
@@ -341,6 +342,13 @@ pub fn run_cmd(
     let (cmd, args) = split_whitespace(line_str);
     #[cfg(target_arch = "riscv32")]
     if cmd == "camera" {
+        // All camera tools share BUSY or reset GDMA. Only live modes
+        // suppress their telemetry in the restored LCD history.
+        let video = matches!(
+            args,
+            "" | "diag" | "full" | "full diag" | "raw" | "panel" | "vpg" | "trace" | "sweep"
+        );
+        crate::Terminal::suspend(terminal, video);
         match args.trim() {
             "" => crate::camera::run(input),
             "diag" => crate::camera::run_preview(input, false, true),
@@ -361,6 +369,7 @@ pub fn run_cmd(
                 );
             }
         }
+        *terminal = crate::attach_terminal();
         return;
     }
     if !cmd.is_empty() {
