@@ -25,6 +25,12 @@ impl Window {
         width: 1920,
         height: 1080,
     };
+    // 480 pixels per LCD line. 896 rows make a whole number of 4 KiB
+    // bridge requests while leaving room for a centered 854-line scanout.
+    pub const PORTRAIT: Self = Self {
+        width: 480,
+        height: 896,
+    };
     pub const PREVIEW: Self = Self {
         width: 640,
         height: 360,
@@ -67,7 +73,7 @@ impl From<LpI2cError> for Gc4023Error {
 /// Identity, output window and frame timing read back from the sensor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Gc4023Info {
-    /// `0x03f0`/`0x03f1`, expected to be `0x4023`.
+    /// `0x03f0`/`0x03f1`, expected to be `0x4023`. 芯片ID 
     pub chip_id: u16,
     /// Output width in pixels (`0x0094`/`0x0095`).
     pub width: u16,
@@ -307,18 +313,21 @@ impl Gc4023 {
         reset_pin: u8,
         window: Window,
     ) -> Result<(), Gc4023Error> {
+        //使用i2c通信
+        //复位引脚先拉低，再拉高
         periph.gpio_configure_output(reset_pin, false);
         periph.systimer_delay_ms(5);
         periph.gpio_set_level(reset_pin, true);
         periph.systimer_delay_ms(10);
-
+        //获取芯片ID 
         let pid_h = sccb.read_reg16(GC4023_SCCB_ADDR, GC4023_REG_CHIP_ID_H)?;
         let pid_l = sccb.read_reg16(GC4023_SCCB_ADDR, GC4023_REG_CHIP_ID_L)?;
         let chip_id = ((pid_h as u16) << 8) | (pid_l as u16);
+        //芯片id不是4023就报err
         if chip_id != GC4023_CHIP_ID {
             return Err(Gc4023Error::UnexpectedChipId(chip_id));
         }
-
+        //写寄存器表
         let bytes = window.bytes();
         for &(reg, mut val) in GC4023_1920X1080_25FPS_REGS {
             if (0x0094..=0x009b).contains(&reg) {
@@ -331,6 +340,7 @@ impl Gc4023 {
             }
         }
         // Verify the actual dimensions before enabling CSI or DMA.
+        //写到窗口寄存器 0x0094..=0x009B，用当前 Window 算出宽、高、起始行、起始列覆盖原值
         for (reg, expected) in (0x0094..=0x0097).zip(bytes) {
             let actual = sccb.read_reg16(GC4023_SCCB_ADDR, reg)?;
             if actual != expected {
@@ -364,6 +374,7 @@ mod tests {
             }
         }
         assert_eq!(Window::FULL.bytes(), old);
+        assert_eq!(Window::PORTRAIT.bytes(), [1, 224, 3, 128, 1, 20, 4, 20]);
         assert_eq!(Window::PREVIEW.bytes(), [2, 128, 1, 104, 2, 32, 3, 196]);
     }
 }

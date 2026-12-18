@@ -15,6 +15,8 @@ use super::{Peripherals, gc4023::Window, regs};
 pub enum CaptureMode {
     /// Slien's original GC4023 window, with hardware demosaic.
     Full,
+    /// Native LCD stride, with whole bursts and no software rotation.
+    Portrait,
     /// Smaller sensor window. Keeps the original RAW10 lane timing.
     Preview,
     /// Reduce traffic again by doing Bayer conversion on CPU0.
@@ -29,6 +31,7 @@ impl CaptureMode {
     pub(super) const fn window(self) -> Window {
         match self {
             Self::Full | Self::Raw => Window::FULL,
+            Self::Portrait => Window::PORTRAIT,
             Self::Preview | Self::Bayer => Window::PREVIEW,
         }
     }
@@ -44,7 +47,7 @@ impl CaptureMode {
         let bits_per_pixel = match self {
             Self::Bayer => 8,
             Self::Raw => 10,
-            Self::Full | Self::Preview => 16,
+            Self::Full | Self::Preview | Self::Portrait => 16,
         };
         width as usize * height as usize * bits_per_pixel / 8
     }
@@ -154,7 +157,9 @@ impl CaptureBurst {
     /// Slien uses 512 words for native 1080p. Use shorter requests on retries.
     pub const fn for_capture(mode: CaptureMode, clock: SensorClock) -> Self {
         match (mode, clock) {
-            (CaptureMode::Full | CaptureMode::Raw, SensorClock::Native) => Self::Normal,
+            (CaptureMode::Full | CaptureMode::Raw | CaptureMode::Portrait, SensorClock::Native) => {
+                Self::Normal
+            }
             (CaptureMode::Full | CaptureMode::Raw, SensorClock::Half) => Self::Short,
             _ => Self::Preview,
         }
@@ -386,6 +391,7 @@ impl<'a> CsiCamera<'a> {
         }
 
         // Power MIPI D-PHY LDO_VO3 at 2500 mV (idempotent when DSI is already running).
+        //打开电源
         periph.enable_ldo_vo3(2500);
         crate::uart::boot_trace(b"CSI: ldo\r\n");
 
@@ -922,7 +928,7 @@ const fn isp_control(mode: CaptureMode) -> u32 {
         CaptureMode::Raw => 0,
         CaptureMode::Bayer => input,
         // Demosaic, RGB to YUV and back, RGB565 output.
-        CaptureMode::Full | CaptureMode::Preview => {
+        CaptureMode::Full | CaptureMode::Preview | CaptureMode::Portrait => {
             input | (1 << 6) | (1 << 10) | (1 << 13) | (4 << 29)
         }
     }
@@ -1004,6 +1010,7 @@ mod tests {
     fn matched_sensor_isp_dma_sizes() {
         for (mode, bytes) in [
             (CaptureMode::Full, 4147200),
+            (CaptureMode::Portrait, 860160),
             (CaptureMode::Preview, 460800),
             (CaptureMode::Bayer, 230400),
         ] {

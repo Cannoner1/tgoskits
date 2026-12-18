@@ -63,6 +63,7 @@ pub(super) unsafe fn draw(mode: CaptureMode, input: *const u16, output: *mut u16
             // Packed RAW10 has no RGB565 view yet. The raw mode only proves
             // that the bridge and DMA deliver a frame.
             CaptureMode::Raw => {}
+            CaptureMode::Portrait => unreachable!("portrait uses the display DMA"),
         }
     }
 }

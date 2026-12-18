@@ -35,6 +35,15 @@ pub use mipi_dsi::PanelProbe;
 const FRAME: usize = CaptureMode::Full.frame_bytes();
 
 const DISPLAY: usize = PANEL.width as usize * PANEL.height as usize * 2;
+const PORTRAIT_BYTES: usize = CaptureMode::Portrait.frame_bytes();
+const PORTRAIT_OFFSET: usize = (PORTRAIT_BYTES - DISPLAY) / 2;
+const _: () = {
+    assert!(CaptureMode::Portrait.dimensions().0 as u32 == PANEL.width);
+    assert!(PORTRAIT_BYTES <= FRAME && PORTRAIT_BYTES.is_multiple_of(4096));
+    assert!(PORTRAIT_OFFSET.is_multiple_of(PANEL.width as usize * 2));
+    assert!(PORTRAIT_OFFSET.is_multiple_of(64));
+    assert!(PORTRAIT_OFFSET + DISPLAY <= PORTRAIT_BYTES);
+};
 pub(super) const RESERVED: usize = 9 * 1024 * 1024;
 const _: () = {
     assert!(FRAME * 2 + DISPLAY <= RESERVED);
@@ -95,6 +104,8 @@ pub enum Error {
     Sensor(Gc4023Error),
     /// CSI, ISP or capture DMA failed.
     Capture(mipi_csi::CsiCameraError),
+    /// Display copy failed or did not retire within its deadline.
+    DisplayCopy { irq: u32, channels: u32, dst: u32 },
     /// No completed frame in three seconds. Register values precede teardown.
     FrameTimeout {
         /// CSI-2 host summary before reading the detailed status.
@@ -222,8 +233,100 @@ pub struct FrameReport {
     pub rendered: [u32; 3],
     /// Same LCD samples after writeback and invalidation.
     pub output: [u32; 3],
-    /// CPU processing time including cache maintenance.
+    /// Time spent processing a frame, including waiting for a display DMA copy.
     pub process_ms: u32,
+}
+
+// DW-GDMA channel 3 is dedicated to memory-to-memory copies while this
+// session owns the controller. CH1 and CH2 have priority over the copy.
+mod display_copy {
+    use super::{DISPLAY, Error, HW, cache, regs};
+    const EN: u32 = 1 << 2;
+    const WE: u32 = 1 << 10;
+    const SAR: usize = 0x300;
+    const DAR: usize = 0x308;
+    const BLOCK_TS: usize = 0x310;
+    const CTL0: usize = 0x318;
+    const CTL1: usize = 0x31c;
+    const CFG0: usize = 0x320;
+    const CFG1: usize = 0x324;
+    const IRQ_ENABLE: usize = 0x380;
+    const IRQ: usize = 0x388;
+    const CLEAR: usize = 0x398;
+    const DONE: u32 = 1 << 1;
+    const ERRORS: u32 = (0x3ff << 5) | (0x3f << 16) | (1 << 25) | (1 << 31);
+
+    pub(super) fn start(src: usize, dst: usize) -> Result<(), Error> {
+        let dma = HW.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+        let channels = dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET);
+        if channels & EN != 0 {
+            return Err(Error::DisplayCopy {
+                irq: dma.read::<u32>(IRQ),
+                channels,
+                dst: dma.read::<u32>(DAR),
+            });
+        }
+        // Both endpoints are on the memory port. Increment 64-bit addresses
+        // with modest bursts so scanout and the CSI FIFO can make progress.
+        dma.write::<u32>(CFG0, 0);
+        dma.write::<u32>(CFG1, (1 << 3) | (1 << 4) | (1 << 23) | (1 << 27));
+        dma.write::<u32>(
+            CTL0,
+            1 | (1 << 2) | (3 << 8) | (3 << 11) | (2 << 14) | (2 << 18),
+        );
+        dma.write::<u32>(CTL1, 0);
+        dma.write::<u32>(SAR, src as u32);
+        dma.write::<u32>(SAR + 4, 0);
+        dma.write::<u32>(DAR, dst as u32);
+        dma.write::<u32>(DAR + 4, 0);
+        dma.write::<u32>(BLOCK_TS, (DISPLAY / 8 - 1) as u32);
+        dma.write::<u32>(IRQ_ENABLE, u32::MAX);
+        dma.write::<u32>(CLEAR, u32::MAX);
+        cache::fence();
+        dma.write::<u32>(regs::DW_GDMA_CHEN0_OFFSET, WE | EN);
+        Ok(())
+    }
+
+    pub(super) fn finished(dst: usize, expired: bool) -> Result<bool, Error> {
+        let dma = HW.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+        let channels = dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET);
+        let irq = dma.read::<u32>(IRQ);
+        let end = dma.read::<u32>(DAR);
+        if irq & ERRORS == 0 {
+            if channels & EN == 0 && irq & DONE != 0 {
+                if end == (dst + DISPLAY) as u32 {
+                    cache::fence();
+                    return Ok(true);
+                }
+            } else if !expired {
+                return Ok(false);
+            }
+        }
+        Err(Error::DisplayCopy {
+            irq,
+            channels,
+            dst: end,
+        })
+    }
+
+    pub(super) fn stop() {
+        let dma = HW.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
+        if dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET) & EN == 0 {
+            return;
+        }
+        // CHEN1 uses the same channel and write-enable bit positions for abort.
+        dma.write::<u32>(regs::DW_GDMA_CHEN1_OFFSET, WE | EN);
+        for _ in 0..50_000 {
+            if dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET) & EN == 0 {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        // Do not release a live source to a later session. The whole DMA
+        // controller belongs to this preview and is reset again at panel init.
+        dma.write::<u32>(regs::DW_GDMA_RESET0_OFFSET, regs::DW_GDMA_RESET0_DMAC_RST);
+        cache::fence();
+    }
 }
 
 /// Exclusive preview session. Dropping it also unwinds partial startup.
@@ -237,6 +340,7 @@ pub struct Preview {
     active: usize,
     mode: CaptureMode,
     last_frame: u64,
+    copy_started: Option<u64>,
     report: FrameReport,
     probe: PanelProbe,
 }
@@ -276,7 +380,7 @@ impl Preview {
         let burst = CaptureBurst::for_capture(mode, clock);
         Self::open(mode, burst, clock, tuning)
     }
-
+    // 初始化部分，会初始化摄像头和屏幕
     fn open(
         mode: CaptureMode,
         burst: CaptureBurst,
@@ -287,10 +391,17 @@ impl Preview {
         session.mode = mode;
         let base = session.base;
         crate::uart::boot_trace(b"camera: sync buffers\r\n");
+        //清理缓存
         for addr in [base, base + FRAME] {
             sync(addr, mode.frame_bytes(), true)?; //清理采集缓冲区CACHE
         }
         crate::uart::boot_trace(b"camera: xclk\r\n");
+        if mode == CaptureMode::Portrait {
+            // Flush any CPU writes left by color bars or an earlier session.
+            // Until teardown only CH3 writes this surface and CH1 reads it.
+            sync(base + 2 * FRAME, DISPLAY, true)?;
+        }
+        //配置 GPIO21 输出 24 MHz 的 XCLK 给传感器
         HW.configure_camera_xclk(XCLK, Some(clock));
         session.xclk = true;
         HW.systimer_delay_ms(5);
@@ -339,6 +450,7 @@ impl Preview {
             active: 0,
             mode: CaptureMode::Full,
             last_frame: 0,
+            copy_started: None,
             report: FrameReport::default(),
             probe: PanelProbe::default(),
         };
@@ -389,14 +501,22 @@ impl Preview {
         let framebuffer = self.base + 2 * FRAME;
         // SAFETY: The surface stays reserved for the whole session, and the
         // read only covers the first cache line the CPU wrote earlier.
-        let pixels = unsafe {
-            let fb = core::ptr::with_exposed_provenance::<u16>(framebuffer);
-            [
-                fb.read_volatile(),
-                fb.add(1).read_volatile(),
-                fb.add(2).read_volatile(),
-                fb.add(3).read_volatile(),
-            ]
+        let pixels = if self.mode == CaptureMode::Portrait
+            && (self.copy_started.is_some()
+                || !self.scanout
+                || sync(framebuffer, cache::PSRAM_CACHE_ALIGNMENT, false).is_err())
+        {
+            [0; 4]
+        } else {
+            unsafe {
+                let fb = core::ptr::with_exposed_provenance::<u16>(framebuffer);
+                [
+                    fb.read_volatile(),
+                    fb.add(1).read_volatile(),
+                    fb.add(2).read_volatile(),
+                    fb.add(3).read_volatile(),
+                ]
+            }
         };
         PanelStatus {
             framebuffer,
@@ -452,6 +572,31 @@ impl Preview {
         Ok(unsafe { core::ptr::with_exposed_provenance::<[u8; 64]>(dst).read_volatile() })
     }
 
+    /// Opt-in diagnostic after a completed portrait delivery. Both buffers
+    /// are read-only until the next poll. Skip all CPU pixel reads otherwise.
+    pub fn sample_portrait(&self) -> Result<Option<([u32; 3], [u32; 3])>, Error> {
+        if self.mode != CaptureMode::Portrait || self.copy_started.is_some() || !self.scanout {
+            return Ok(None);
+        }
+        let sample = |addr: usize| -> Result<[u32; 3], Error> {
+            let line = cache::PSRAM_CACHE_ALIGNMENT;
+            let start = addr & !(line - 1);
+            sync(
+                start,
+                (addr - start + DISPLAY).next_multiple_of(line),
+                false,
+            )?;
+            // SAFETY: This session owns both PSRAM slots. CH2 writes only
+            // the active slot, CH3 is idle, and CH1 only reads the surface.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<u8>(addr), DISPLAY)
+            };
+            Ok(scale::band_hashes(bytes, PANEL.height as usize))
+        };
+        let src = self.base + (self.active ^ 1) * FRAME + PORTRAIT_OFFSET;
+        Ok(Some((sample(src)?, sample(self.base + 2 * FRAME)?)))
+    }
+
     /// Returns the snapshot saved before the last poll could change CH2.
     pub fn frame_report(&self) -> &FrameReport {
         &self.report
@@ -471,6 +616,22 @@ impl Preview {
         let now = clic::counter();
         let elapsed_ms =
             |then, end: u64| ((end.wrapping_sub(then) & ((1u64 << 52) - 1)) / 16_000) as u32;
+        if let Some(start) = self.copy_started {
+            // CH2 can fill the other buffer in parallel. Until CH3 retires
+            // we cannot give its source back to CH2, even if CH2 finishes.
+            let ms = elapsed_ms(start, now);
+            if !display_copy::finished(self.base + 2 * FRAME, ms >= 100)? {
+                return Ok(false);
+            }
+            self.copy_started = None;
+            self.report.process_ms = ms;
+            if !self.scanout {
+                HW.start_dsi_scanout(&PANEL);
+                self.scanout = true;
+            }
+            self.last_frame = now;
+            return Ok(true);
+        }
         let transfer = csi.transfer();
         let report = &mut self.report;
         if report.transfer.start != transfer.start || report.transfer.complete() == Ok(true) {
@@ -501,6 +662,11 @@ impl Preview {
         csi.arm_buffer(self.base + next * FRAME)
             .map_err(Error::Capture)?;
         self.active = next;
+        if self.mode == CaptureMode::Portrait {
+            display_copy::start(completed + PORTRAIT_OFFSET, self.base + 2 * FRAME)?;
+            self.copy_started = Some(now);
+            return Ok(false);
+        }
         sync(completed, self.mode.frame_bytes(), false)?;
         // SAFETY: CH2 is writing only the other reserved slot. This view
         // ends before a future poll can give this slot back to the DMA.
@@ -553,6 +719,9 @@ impl Drop for Preview {
         }
         if let Some(csi) = &self.capture {
             csi.stop();
+        }
+        if self.copy_started.is_some() {
+            display_copy::stop();
         }
         if self.xclk {
             HW.gpio_configure_output(RESET, false);

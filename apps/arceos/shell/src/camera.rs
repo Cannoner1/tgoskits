@@ -1,17 +1,21 @@
 use core::time::Duration;
 use std::{
     os::arceos::modules::{
-        ax_hal::platform::{
-            boost_cpu_clock,
-            camera::{
-                CaptureMode, Error, Preview, SensorClock, Tuning, dmatest as gdma_dmatest,
-                probe_sensor,
+        ax_hal::{
+            cpu_num,
+            platform::{
+                boost_cpu_clock,
+                camera::{
+                    CaptureMode, Error, Preview, SensorClock, Tuning, dmatest as gdma_dmatest,
+                    probe_sensor,
+                },
+                camera_clock_info, init_ramfs_psram,
             },
-            camera_clock_info, init_ramfs_psram,
         },
         ax_runtime::{console::TaskConsoleInput, serial::RxItem},
     },
     print, println, thread,
+    time::Instant,
 };
 
 /// Report whether the camera is wired and answering, and what it outputs.
@@ -52,7 +56,20 @@ pub fn probe() {
 }
 
 pub fn run(input: &TaskConsoleInput) {
-    println!("camera: GC4023 -> ST7102 (v18), press q to stop");
+    run_preview(input, false, false);
+}
+
+pub fn run_preview(input: &TaskConsoleInput, full: bool, diagnostics: bool) {
+    println!("camera: GC4023 -> ST7102 (v19), press q to stop");
+    // The clock handoff masks local interrupts only. Never start it while
+    // another core may be executing from flash. No DMA self-test is needed.
+    if camera_clock_info().1 == 0 && cpu_num() == 1 {
+        println!("camera: switching XTAL to CPLL");
+        if !boost_cpu_clock() {
+            println!("camera: CPLL setup failed, check clock trace");
+            return;
+        }
+    }
     let (cpu, source, mem, sys, apb) = camera_clock_info();
     println!(
         "camera: CPU ~{cpu} MHz, root={source} (0=XTAL 1=CPLL), MEM /{mem}, SYS /{sys}, APB /{apb}"
@@ -72,20 +89,34 @@ pub fn run(input: &TaskConsoleInput) {
     // A 12 MHz XCLK never produced a single CSI packet, so only the 24 MHz
     // profiles are worth retrying. A cropped window alone does not change the
     // peak rate within a line.
-    let attempts = [
-        (CaptureMode::Full, SensorClock::Native),
-        (CaptureMode::Preview, SensorClock::Native),
-        (CaptureMode::Bayer, SensorClock::Native),
-    ];
-    for (index, (mode, clock)) in attempts.into_iter().enumerate() {
-        match show(input, mode, clock) {
+    let attempts = if full {
+        &[CaptureMode::Full][..]
+    } else {
+        &[
+            CaptureMode::Portrait,
+            CaptureMode::Full,
+            CaptureMode::Preview,
+            CaptureMode::Bayer,
+        ][..]
+    };
+    let clock = SensorClock::Native;
+    for (index, &mode) in attempts.iter().enumerate() {
+        match show(input, mode, clock, diagnostics) {
             Ok(()) => {
                 println!("camera: stopped");
                 break;
             }
             Err(error) => {
                 println!("camera: {error:#x?}");
-                let retry = error.can_retry_capture(clock);
+                let retry = error.can_retry_capture(clock)
+                    || (mode == CaptureMode::Portrait
+                        && matches!(
+                            error,
+                            Error::DisplayCopy { .. }
+                                | Error::FrameTimeout { .. }
+                                | Error::Sensor(_)
+                                | Error::Capture(_)
+                        ));
                 if !retry || index + 1 == attempts.len() {
                     break;
                 }
@@ -103,7 +134,7 @@ pub fn run(input: &TaskConsoleInput) {
 pub fn panel(input: &TaskConsoleInput) {
     match Preview::show_color_bars() {
         Ok(session) => {
-            println!("camera: ST7102 RGB565 color bars (v18), press q to stop");
+            println!("camera: ST7102 RGB565 color bars (v19), press q to stop");
             println!("camera: {:#x?}", session.panel_status());
             // CH1 reloads the static surface autonomously. Sleep on UART RX,
             // just like the shell prompt, without arming a periodic wakeup.
@@ -141,12 +172,17 @@ fn is_quit(item: &RxItem) -> bool {
     )
 }
 
-fn show(input: &TaskConsoleInput, mode: CaptureMode, clock: SensorClock) -> Result<(), Error> {
+fn show(
+    input: &TaskConsoleInput,
+    mode: CaptureMode,
+    clock: SensorClock,
+    diagnostics: bool,
+) -> Result<(), Error> {
     let (width, height) = mode.dimensions();
     let format = match mode {
         CaptureMode::Bayer => "RAW8",
         CaptureMode::Raw => "RAW10",
-        CaptureMode::Full | CaptureMode::Preview => "RGB565",
+        CaptureMode::Full | CaptureMode::Preview | CaptureMode::Portrait => "RGB565",
     };
     let path = if mode == CaptureMode::Raw {
         "CSI host -> bridge -> GDMA (ISP bypassed)"
@@ -160,6 +196,10 @@ fn show(input: &TaskConsoleInput, mode: CaptureMode, clock: SensorClock) -> Resu
         clock.lane_mbps(),
         Tuning::DEFAULT.bridge_burst_len
     );
+    let portrait = mode == CaptureMode::Portrait;
+    if portrait {
+        println!("camera: native crop 480x854, CH2 -> CH3 -> CH1, no rotation");
+    }
     let mut preview = Preview::start_with_clock(mode, clock)?;
     let mut frames = 0u32;
     let mut drops = 0;
@@ -168,7 +208,12 @@ fn show(input: &TaskConsoleInput, mode: CaptureMode, clock: SensorClock) -> Resu
     // replay even when the two buffers contain different stale images.
     let mut previous = [None; 2];
     let mut repeats = [0u32; 2];
-    println!("camera: v18 hashes top/middle/bottom, first 12 frames then every 15");
+    let mut since = Instant::now();
+    let mut interval_frames = 0u32;
+    let mut processing = 0u32;
+    if diagnostics {
+        println!("camera: diagnostic readback enabled, hashes top/middle/bottom");
+    }
     loop {
         if quit_requested(input) {
             return Ok(());
@@ -187,6 +232,42 @@ fn show(input: &TaskConsoleInput, mode: CaptureMode, clock: SensorClock) -> Resu
         if delivered {
             frames = frames.wrapping_add(1);
             waiting = 0;
+            interval_frames += 1;
+            processing += r.process_ms;
+            let ms = since.elapsed().as_millis() as u32;
+            if ms >= 2000 {
+                let rate = interval_frames * 10_000 / ms;
+                let stage = if portrait { "CH3" } else { "cpu" };
+                println!(
+                    "camera: fps={}.{} n={} drop={} {stage}={}ms wait={}ms",
+                    rate / 10,
+                    rate % 10,
+                    frames,
+                    r.dropped,
+                    processing / interval_frames,
+                    r.elapsed_ms
+                );
+                since = Instant::now();
+                interval_frames = 0;
+                processing = 0;
+            }
+            if !diagnostics {
+                continue;
+            }
+            if portrait {
+                if frames <= 2 || frames.is_multiple_of(30) {
+                    print_transfer(&preview, frames, "OK");
+                    if let Some((src, dst)) = preview.sample_portrait()? {
+                        println!(
+                            "  CH3={}ms in={src:08x?} out={dst:08x?} match={}",
+                            r.process_ms,
+                            src == dst
+                        );
+                    }
+                    print_scanout(&preview);
+                }
+                continue;
+            }
             let i = r.slot;
             repeats[i] = if previous[i] == Some(r.input) {
                 repeats[i].saturating_add(1)
@@ -214,14 +295,16 @@ fn show(input: &TaskConsoleInput, mode: CaptureMode, clock: SensorClock) -> Resu
             let dropped = drops != r.dropped;
             drops = r.dropped;
             let interval = r.elapsed_ms / 500;
-            if interval > waiting || (dropped && drops <= 4) {
+            if interval > waiting || (diagnostics && dropped && drops <= 4) {
                 waiting = interval;
                 print_transfer(&preview, frames, if dropped { "SHORT" } else { "WAIT" });
                 if frames > 0 && mode != CaptureMode::Raw {
                     print_scanout(&preview);
                 }
             }
-            thread::sleep(Duration::from_millis(2));
+            if !dropped {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }
@@ -409,7 +492,7 @@ pub fn trace(input: &TaskConsoleInput) {
 /// the bridge and DW-GDMA pair from the ISP hand-off.
 pub fn raw(input: &TaskConsoleInput) {
     println!("camera: GC4023 RAW10 with the ISP bypassed, press q to stop");
-    match show(input, CaptureMode::Raw, SensorClock::Native) {
+    match show(input, CaptureMode::Raw, SensorClock::Native, true) {
         Ok(()) => {
             println!("camera: stopped");
         }

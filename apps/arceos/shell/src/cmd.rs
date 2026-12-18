@@ -318,7 +318,7 @@ fn do_uname(_args: &str) {
 pub(super) fn do_help(_args: &str) {
     println!("Available commands:");
     #[cfg(target_arch = "riscv32")]
-    println!("  camera [probe|panel|vpg|raw|trace|sweep|dmatest|boost]");
+    println!("  camera [full|diag|full diag|probe|panel|vpg|raw|trace|sweep|dmatest|boost]");
     for (name, _) in CMD_TABLE {
         println!("  {name}");
     }
@@ -343,6 +343,9 @@ pub fn run_cmd(
     if cmd == "camera" {
         match args.trim() {
             "" => crate::camera::run(input),
+            "diag" => crate::camera::run_preview(input, false, true),
+            "full" => crate::camera::run_preview(input, true, false),
+            "full diag" => crate::camera::run_preview(input, true, true),
             "probe" => crate::camera::probe(),
             "panel" => crate::camera::panel(input),
             "vpg" => crate::camera::vpg(input),
@@ -352,7 +355,10 @@ pub fn run_cmd(
             "dmatest" => crate::camera::dmatest(),
             "boost" => crate::camera::boost(),
             _ => {
-                println!("usage: camera [probe|panel|vpg|raw|trace|sweep|dmatest|boost]");
+                println!(
+                    "usage: camera [full|diag|full \
+                     diag|probe|panel|vpg|raw|trace|sweep|dmatest|boost]"
+                );
             }
         }
         return;

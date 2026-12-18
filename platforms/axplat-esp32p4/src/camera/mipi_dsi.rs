@@ -342,6 +342,7 @@ const PHY_PLL_RANGES: &[(u32, u32, u8)] = &[
 ];
 
 /// Computes D-PHY PLL `(N, M, hs_freq_sel)` from `ref_mhz` (40 MHz XTAL) and `lane_mbps`.
+/// 第一步，计算 PLL 和时序参数
 pub fn compute_phy_pll(ref_mhz: u32, lane_mbps: u32) -> Result<PhyPllParams, DsiError> {
     if !(80..=1500).contains(&lane_mbps) || ref_mhz < 5 {
         return Err(DsiError::InvalidConfig);
@@ -359,7 +360,7 @@ pub fn compute_phy_pll(ref_mhz: u32, lane_mbps: u32) -> Result<PhyPllParams, Dsi
     let mut best_n = 0u8;
     let mut best_m = 0u16;
     let mut best_actual = 0u32;
-
+    //暴力搜索合适的PLL 的反馈分频比 
     for n in min_n..=max_n {
         let m = (lane_mbps * n) / ref_mhz;
         if (m & 1) == 0 && m > 0 {
@@ -386,12 +387,13 @@ pub fn compute_phy_pll(ref_mhz: u32, lane_mbps: u32) -> Result<PhyPllParams, Dsi
         actual_lane_mbps_x100: best_actual,
     })
 }
-
+//四舍五入
 const fn round_div_u64(num: u64, den: u64) -> u32 {
     ((num + den / 2) / den) as u32
 }
 
 /// Computes DPI clock divider (`PLL_F240M`) and compensated DSI Host / Bridge horizontal timings.
+/// 计算 DPI 时钟分频器（PLL_F240M）以及经过补偿的 DSI Host / Bridge 水平时序。这些时序并不一样，所以要计算出来
 pub fn compute_dpi_timing(
     cfg: &DsiPanelConfig,
     pll: PhyPllParams,
@@ -498,6 +500,7 @@ impl Peripherals {
     pub fn enable_ldo_vo3(&self, voltage_mv: u32) {
         let efuse = self.window(regs::EFUSE_BASE, regs::EFUSE_SIZE);
         let mac_sys_3 = efuse.read::<u32>(regs::EFUSE_RD_MAC_SYS_3_OFFSET);
+        //算出写进寄存器的 DREF（基准码） 和 MUL（倍率码）
         let (dref, mul) = compute_ldo_vo3_dref_mul(voltage_mv, mac_sys_3);
 
         let pmu = self.window(regs::PMU_BASE, regs::PMU_SIZE);
@@ -672,6 +675,7 @@ impl Peripherals {
     /// # Safety
     /// `fb_phys_addr` must point to a live, contiguous `width * height * 2` byte
     /// buffer in PSRAM or L2MEM whose cache lines have been cleaned.
+    /// 初始化屏幕
     pub unsafe fn init_mipi_dsi_panel(
         &self,
         cfg: &DsiPanelConfig,
