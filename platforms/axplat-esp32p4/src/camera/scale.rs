@@ -22,6 +22,25 @@ fn source<const W: usize, const H: usize>(x: usize, y: usize) -> usize {
     (x * H / WIDTH) * W + (HEIGHT - 1 - y) * W / HEIGHT
 }
 
+/// Hash a grid in each horizontal third. Use byte strides so the same
+/// sampling works for RGB565, RAW8 and packed RAW10.
+pub(super) fn band_hashes(bytes: &[u8], rows: usize) -> [u32; 3] {
+    let stride = bytes.len() / rows;
+    core::array::from_fn(|band| {
+        let mut hash = 0x811c9dc5u32;
+        for row in 0..6 {
+            let y = (band * 12 + 2 * row + 1) * rows / 36;
+            for col in 0..16 {
+                let x = (2 * col + 1) * (stride / 2) / 32 * 2;
+                let i = y * stride + x;
+                let value = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+                hash = (hash ^ u32::from(value)).wrapping_mul(0x01000193);
+            }
+        }
+        hash
+    })
+}
+
 // One RGGB cell supplies one RGB565 color. Both green samples contribute.
 fn bayer565(top: u16, bottom: u16) -> u16 {
     let red = top & 0xff;
@@ -78,6 +97,16 @@ unsafe fn render<const W: usize, const H: usize, const BAYER: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn band_hashes_isolate_changes_in_last_third() {
+        let mut bytes = [0u8; 36 * 64];
+        let first = band_hashes(&bytes, 36);
+        bytes[24 * 64..].fill(0x81);
+        let second = band_hashes(&bytes, 36);
+        assert_eq!(first[..2], second[..2]);
+        assert_ne!(first[2], second[2]);
+    }
+
     #[test]
     fn panel_rows_match_rgb565_stride() {
         let mut surface = [0u16; WIDTH * HEIGHT];

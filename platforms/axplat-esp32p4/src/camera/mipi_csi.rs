@@ -221,6 +221,57 @@ pub enum CsiCameraError {
     ClockReadback { ctrl25: u32, ctrl26: u32 },
     /// DW-GDMA channel 2 reported a bus or descriptor error (`INTSTATUS0`).
     DmaError(u32),
+    /// Channel 2 still owns the previous transfer.
+    ChannelBusy,
+    /// The new destination or cleared completion flags did not latch.
+    ArmFailed {
+        expected: u32,
+        actual: u32,
+        status: u32,
+    },
+}
+
+/// CH2 registers sampled before clearing flags or programming the next buffer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureTransfer {
+    /// Destination programmed at arm time.
+    pub start: u32,
+    /// Hardware destination address at the poll.
+    pub dst: u32,
+    /// Size of one frame in bytes.
+    pub expected: u32,
+    /// Raw CH2 interrupt flags.
+    pub irq: u32,
+    /// Channel ownership at the poll.
+    pub enabled: bool,
+    /// Completed block transfer count (64-bit words).
+    pub beats: u32,
+    /// Remaining FIFO data.
+    pub fifo: u32,
+}
+
+impl CaptureTransfer {
+    /// Destination register displacement, not a cumulative frame counter.
+    pub fn moved(self) -> u32 {
+        self.dst.wrapping_sub(self.start)
+    }
+
+    pub(super) fn complete(self) -> Result<bool, CsiCameraError> {
+        const ERRORS: u32 = (0x3ff << 5) | (0x3f << 16) | (1 << 25) | (1 << 31);
+        if self.irq & ERRORS != 0 {
+            return Err(CsiCameraError::DmaError(self.irq));
+        }
+        // BLOCK_TFR_DONE can precede the final write. Never reprogram a live
+        // channel. A disabled channel alone is not proof of a new transfer.
+        Ok(!self.enabled && self.irq & 3 != 0 && self.fifo == 0)
+    }
+
+    pub(super) fn full_length(self) -> bool {
+        // Some controllers expose a reloaded DAR after retirement. Accept
+        // that only with a fresh DMA_TFR_DONE and an exact completed count.
+        self.moved() == self.expected
+            || (self.moved() == 0 && self.irq & 2 != 0 && self.beats == self.expected / 8)
+    }
 }
 
 /// Live capture registers, sampled without disturbing the running transfer.
@@ -603,10 +654,21 @@ impl<'a> CsiCamera<'a> {
             return Err(CsiCameraError::InvalidBuffer);
         }
         let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
-        dma.write::<u32>(regs::DW_GDMA_CHEN0_OFFSET, regs::DW_GDMA_CHEN0_CH2_EN_WE);
-        self.destination.set(dst_phys as u32);
+        if dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET) & regs::DW_GDMA_CHEN0_CH2_EN != 0 {
+            return Err(CsiCameraError::ChannelBusy);
+        }
         self.configure(&dma, dst_phys as u32);
         fence(Ordering::SeqCst);
+        let actual = dma.read::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET);
+        let status = dma.read::<u32>(regs::DW_GDMA_CH2_INTSTATUS0_OFFSET);
+        if actual != dst_phys as u32 || status & 3 != 0 {
+            return Err(CsiCameraError::ArmFailed {
+                expected: dst_phys as u32,
+                actual,
+                status,
+            });
+        }
+        self.destination.set(dst_phys as u32);
         dma.write::<u32>(
             regs::DW_GDMA_CHEN0_OFFSET,
             regs::DW_GDMA_CHEN0_CH2_EN | regs::DW_GDMA_CHEN0_CH2_EN_WE,
@@ -665,9 +727,7 @@ impl<'a> CsiCamera<'a> {
     /// attributed to one stage. Bridge and ISP flags are cleared after reading.
     pub fn dump(&self) -> CaptureDump {
         let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
-        let brg = self
-            .periph
-            .window(regs::CSI_BRG_BASE, regs::CSI_BRG_SIZE);
+        let brg = self.periph.window(regs::CSI_BRG_BASE, regs::CSI_BRG_SIZE);
         let clkrst = self
             .periph
             .window(regs::HP_SYS_CLKRST_BASE, regs::HP_SYS_CLKRST_SIZE);
@@ -737,24 +797,20 @@ impl<'a> CsiCamera<'a> {
         }
     }
 
-    /// Returns true on either single-block completion flag. The controller
-    /// may also retire CH2 between the two register reads. In that case
-    /// require a complete transfer count before handing memory to the CPU.
-    pub fn poll_frame_ready(&self) -> Result<bool, CsiCameraError> {
+    /// Read the enable bit first. If retirement races with this read, the
+    /// next poll observes it. Only configure() acknowledges the old flags.
+    pub(super) fn transfer(&self) -> CaptureTransfer {
         let dma = self.periph.window(regs::DW_GDMA_BASE, regs::DW_GDMA_SIZE);
-        let mut status = dma.read::<u32>(regs::DW_GDMA_CH2_INTSTATUS0_OFFSET);
         let enabled = dma.read::<u32>(regs::DW_GDMA_CHEN0_OFFSET) & regs::DW_GDMA_CHEN0_CH2_EN != 0;
-        let transferred = if enabled {
-            0
-        } else {
-            status |= dma.read::<u32>(regs::DW_GDMA_CH2_INTSTATUS0_OFFSET);
-            dma.read::<u32>(regs::DW_GDMA_CH2_STATUS0_OFFSET) & 0x003f_ffff
-        };
-        let result = frame_ready(status, enabled, transferred, self.transfer_qwords);
-        if !matches!(result, Ok(false)) {
-            dma.write::<u32>(regs::DW_GDMA_CH2_INTCLEAR0_OFFSET, 0xffff_ffff);
+        CaptureTransfer {
+            start: self.destination.get(),
+            dst: dma.read::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET),
+            expected: self.transfer_qwords * 8,
+            irq: dma.read::<u32>(regs::DW_GDMA_CH2_INTSTATUS0_OFFSET),
+            enabled,
+            beats: dma.read::<u32>(regs::DW_GDMA_CH2_STATUS0_OFFSET) & 0x003f_ffff,
+            fifo: dma.read::<u32>(regs::DW_GDMA_CH2_STATUS1_OFFSET) & 0x7fff,
         }
-        result
     }
 
     /// Snapshot before stopping capture, since stop clears hardware evidence.
@@ -929,21 +985,6 @@ pub(super) const fn frame_dropped(bridge: u32) -> bool {
     bridge & (DISCARD | BUF_OVERRUN | ASYNC_FIFO_OVF) != 0
 }
 
-// CH2 is a single block, with one complete sensor frame per arm.
-// Do not accept a disabled channel alone: a failed arm also leaves it idle.
-fn frame_ready(
-    status: u32,
-    enabled: bool,
-    transferred: u32,
-    expected: u32,
-) -> Result<bool, CsiCameraError> {
-    const ERRORS: u32 = (0x3ff << 5) | (0x3f << 16) | (1 << 25) | (1 << 31);
-    if status & ERRORS != 0 {
-        return Err(CsiCameraError::DmaError(status));
-    }
-    Ok(status & 3 != 0 || (!enabled && transferred == expected))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,7 +1011,10 @@ mod tests {
             assert_eq!(bytes % (8 * CaptureBurst::Preview.words() as usize), 0);
             let cfg = CsiCameraConfig::gc4023(mode, CaptureBurst::Short, SensorClock::Native);
             let (w, h) = mode.dimensions();
-            assert_eq!(cfg.bridge_frame(), u32::from(w) << 12 | u32::from(h) | (1 << 24));
+            assert_eq!(
+                cfg.bridge_frame(),
+                u32::from(w) << 12 | u32::from(h) | (1 << 24)
+            );
             assert_eq!(cfg.isp_frame() >> 29, 0);
             let ctrl = isp_control(mode);
             assert_eq!(ctrl & (1 << 9), 0);
@@ -990,16 +1034,31 @@ mod tests {
 
     #[test]
     fn single_block_completion() {
-        let beats = (CaptureMode::Full.frame_bytes() / 8) as u32;
-        assert_eq!(frame_ready(1, true, 0, beats), Ok(true));
-        assert_eq!(frame_ready(2, false, 0, beats), Ok(true));
-        assert_eq!(frame_ready(0, false, beats, beats), Ok(true));
-        assert_eq!(frame_ready(0, false, 0, beats), Ok(false));
-        assert_eq!(frame_ready(0, false, beats - 1, beats), Ok(false));
-        assert_eq!(frame_ready(0, true, beats, beats), Ok(false));
-        assert_eq!(
-            frame_ready(0x21, false, beats, beats),
-            Err(CsiCameraError::DmaError(0x21))
-        );
+        let mut t = CaptureTransfer {
+            start: 0x49700000,
+            dst: 0x49700400,
+            expected: 1024,
+            enabled: true,
+            irq: 1,
+            ..Default::default()
+        };
+        assert_eq!(t.complete(), Ok(false));
+        t.irq = 2;
+        assert_eq!(t.complete(), Ok(false));
+        t.enabled = false;
+        t.fifo = 1;
+        assert_eq!(t.complete(), Ok(false));
+        t.fifo = 0;
+        assert_eq!(t.complete(), Ok(true));
+        assert!(t.full_length());
+        t.dst -= 8;
+        t.beats = 128;
+        assert!(!t.full_length());
+        t.dst = t.start;
+        assert!(t.full_length());
+        t.irq = 0;
+        assert_eq!(t.complete(), Ok(false));
+        t.irq = 0x21;
+        assert_eq!(t.complete(), Err(CsiCameraError::DmaError(0x21)));
     }
 }

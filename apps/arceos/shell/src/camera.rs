@@ -2,11 +2,12 @@ use core::time::Duration;
 use std::{
     os::arceos::modules::{
         ax_hal::platform::{
+            boost_cpu_clock,
             camera::{
-                CaptureBurst, CaptureMode, Error, Preview, SensorClock, Tuning, dmatest as gdma_dmatest,
+                CaptureMode, Error, Preview, SensorClock, Tuning, dmatest as gdma_dmatest,
                 probe_sensor,
             },
-            camera_clock_info, boost_cpu_clock, init_ramfs_psram,
+            camera_clock_info, init_ramfs_psram,
         },
         ax_runtime::{console::TaskConsoleInput, serial::RxItem},
     },
@@ -34,10 +35,7 @@ pub fn probe() {
     }
     match result.sensor {
         Ok(info) => {
-            println!(
-                "camera: chip id 0x{:04x} (expected 0x4023)",
-                info.chip_id
-            );
+            println!("camera: chip id 0x{:04x} (expected 0x4023)", info.chip_id);
             println!(
                 "camera: output {}x{} from row {} column {}",
                 info.width, info.height, info.row, info.col
@@ -54,7 +52,7 @@ pub fn probe() {
 }
 
 pub fn run(input: &TaskConsoleInput) {
-    println!("camera: GC4023 -> ST7102 (v17), press q to stop");
+    println!("camera: GC4023 -> ST7102 (v18), press q to stop");
     let (cpu, source, mem, sys, apb) = camera_clock_info();
     println!(
         "camera: CPU ~{cpu} MHz, root={source} (0=XTAL 1=CPLL), MEM /{mem}, SYS /{sys}, APB /{apb}"
@@ -105,7 +103,7 @@ pub fn run(input: &TaskConsoleInput) {
 pub fn panel(input: &TaskConsoleInput) {
     match Preview::show_color_bars() {
         Ok(session) => {
-            println!("camera: ST7102 RGB565 color bars (v17), press q to stop");
+            println!("camera: ST7102 RGB565 color bars (v18), press q to stop");
             println!("camera: {:#x?}", session.panel_status());
             // CH1 reloads the static surface autonomously. Sleep on UART RX,
             // just like the shell prompt, without arming a periodic wakeup.
@@ -153,36 +151,118 @@ fn show(input: &TaskConsoleInput, mode: CaptureMode, clock: SensorClock) -> Resu
     let path = if mode == CaptureMode::Raw {
         "CSI host -> bridge -> GDMA (ISP bypassed)"
     } else {
-        "ISP PLL160"
+        "ISP PLL240"
     };
     println!(
-        "camera: GC4023 {width}x{height} RAW10 -> {path} -> {format}, XCLK={} MHz, CSI \
-         target={} Mbps/lane, burst={}",
+        "camera: GC4023 {width}x{height} RAW10 -> {path} -> {format}, XCLK={} MHz, CSI target={} \
+         Mbps/lane, burst={}",
         clock.mhz(),
         clock.lane_mbps(),
-        CaptureBurst::for_capture(mode, clock).words()
+        Tuning::DEFAULT.bridge_burst_len
     );
     let mut preview = Preview::start_with_clock(mode, clock)?;
     let mut frames = 0u32;
+    let mut drops = 0;
+    let mut waiting = 0;
+    // Compare each slot with its own previous delivery to catch A/B/A/B
+    // replay even when the two buffers contain different stale images.
+    let mut previous = [None; 2];
+    let mut repeats = [0u32; 2];
+    println!("camera: v18 hashes top/middle/bottom, first 12 frames then every 15");
     loop {
         if quit_requested(input) {
             return Ok(());
         }
-        if preview.poll()? {
-            frames = frames.saturating_add(1);
-            if frames == 1 {
+        let delivered = match preview.poll() {
+            Ok(done) => done,
+            Err(error) => {
+                print_transfer(&preview, frames, "ERROR");
+                if frames > 0 && mode != CaptureMode::Raw {
+                    print_scanout(&preview);
+                }
+                return Err(error);
+            }
+        };
+        let r = preview.frame_report();
+        if delivered {
+            frames = frames.wrapping_add(1);
+            waiting = 0;
+            let i = r.slot;
+            repeats[i] = if previous[i] == Some(r.input) {
+                repeats[i].saturating_add(1)
+            } else {
+                0
+            };
+            previous[i] = Some(r.input);
+            if frames <= 12 || frames.is_multiple_of(15) || repeats[i] == 3 {
+                print_transfer(&preview, frames, "OK");
                 println!(
-                    "camera: first frame {width}x{height} -> {format}, {} bytes moved",
-                    preview.capture_progress()
+                    "  in={:08x?} same_slot={} cpu={}ms",
+                    r.input, repeats[i], r.process_ms
                 );
-            } else if frames == 10 {
-                println!("camera: 10 frames delivered");
-                println!("camera: {:#x?}", preview.panel_status());
+                if mode != CaptureMode::Raw {
+                    println!(
+                        "  render={:08x?} out={:08x?} match={}",
+                        r.rendered,
+                        r.output,
+                        r.rendered == r.output
+                    );
+                    print_scanout(&preview);
+                }
             }
         } else {
+            let dropped = drops != r.dropped;
+            drops = r.dropped;
+            let interval = r.elapsed_ms / 500;
+            if interval > waiting || (dropped && drops <= 4) {
+                waiting = interval;
+                print_transfer(&preview, frames, if dropped { "SHORT" } else { "WAIT" });
+                if frames > 0 && mode != CaptureMode::Raw {
+                    print_scanout(&preview);
+                }
+            }
             thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+fn print_transfer(preview: &Preview, frames: u32, event: &str) {
+    let report = preview.frame_report();
+    let t = report.transfer;
+    let slot = if report.slot == 0 { "A" } else { "B" };
+    println!(
+        "camera: {event} n={frames} slot={slot} CH2 base={:#x} dst={:#x} moved={}/{} irq={:#x} \
+         en={} beats={} fifo={} early={:#x} drop={} wait={}ms",
+        t.start,
+        t.dst,
+        t.moved(),
+        t.expected,
+        t.irq,
+        t.enabled,
+        t.beats,
+        t.fifo,
+        report.early,
+        report.dropped,
+        report.elapsed_ms
+    );
+}
+
+fn print_scanout(preview: &Preview) {
+    let panel = preview.take_scanout_status();
+    println!(
+        "  CH1 fb={:#x} src={:#x} en={} irq={:#x} beats={} fifo={} dsi={:#x} depth={} under={} \
+         vsync={}",
+        panel.framebuffer,
+        panel.source,
+        panel.enabled,
+        panel.dma,
+        panel.beats,
+        panel.fifo,
+        panel.bridge,
+        panel.depth,
+        panel.bridge & 1 != 0,
+        panel.bridge & 2 != 0
+    );
 }
 
 /// Try several CSI bridge / DW-GDMA handshake settings in one run and report
@@ -192,10 +272,34 @@ pub fn sweep(input: &TaskConsoleInput) {
     const BASE: Tuning = Tuning::DEFAULT;
     let variants: [(&str, Tuning); 7] = [
         ("idf baseline, full reconfig per arm", BASE),
-        ("ct1 ioc bit26 set", Tuning { ct1_ioc: true, ..BASE }),
-        ("no status fetch addr", Tuning { status_fetch: false, ..BASE }),
-        ("dma as flow controller", Tuning { dma_flow_ctrl: true, ..BASE }),
-        ("bridge clk always on", Tuning { bridge_clk_on: true, ..BASE }),
+        (
+            "ct1 ioc bit26 set",
+            Tuning {
+                ct1_ioc: true,
+                ..BASE
+            },
+        ),
+        (
+            "no status fetch addr",
+            Tuning {
+                status_fetch: false,
+                ..BASE
+            },
+        ),
+        (
+            "dma as flow controller",
+            Tuning {
+                dma_flow_ctrl: true,
+                ..BASE
+            },
+        ),
+        (
+            "bridge clk always on",
+            Tuning {
+                bridge_clk_on: true,
+                ..BASE
+            },
+        ),
         (
             "bridge burst 128 + msize 128",
             Tuning {
@@ -336,12 +440,14 @@ pub fn dmatest() {
 pub fn boost() {
     let (cpu, source, mem, sys, apb) = camera_clock_info();
     println!(
-        "camera: before CPU ~{cpu} MHz, root={source} (0=XTAL 1=CPLL), MEM /{mem}, SYS /{sys}, APB /{apb}"
+        "camera: before CPU ~{cpu} MHz, root={source} (0=XTAL 1=CPLL), MEM /{mem}, SYS /{sys}, \
+         APB /{apb}"
     );
     let ok = boost_cpu_clock();
     let (cpu, source, mem, sys, apb) = camera_clock_info();
     println!(
-        "camera: boost={ok} CPU ~{cpu} MHz, root={source} (0=XTAL 1=CPLL), MEM /{mem}, SYS /{sys}, APB /{apb}"
+        "camera: boost={ok} CPU ~{cpu} MHz, root={source} (0=XTAL 1=CPLL), MEM /{mem}, SYS \
+         /{sys}, APB /{apb}"
     );
     if ok {
         dmatest();

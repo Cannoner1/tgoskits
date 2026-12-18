@@ -24,10 +24,12 @@ mod mipi_dsi;
 mod regs;
 mod scale;
 
-pub use mipi_csi::{CaptureBurst, CaptureDump, CaptureMode, CaptureStatus, SensorClock, Tuning};
-pub use mipi_dsi::PanelProbe;
 pub use gc4023::Gc4023Info;
 pub use lp_i2c::LpI2cError;
+pub use mipi_csi::{
+    CaptureBurst, CaptureDump, CaptureMode, CaptureStatus, CaptureTransfer, SensorClock, Tuning,
+};
+pub use mipi_dsi::PanelProbe;
 
 // Keep the RAMFS partition and LCD address stable across retries.
 const FRAME: usize = CaptureMode::Full.frame_bytes();
@@ -201,6 +203,29 @@ pub struct PanelStatus {
     pub pixels: [u16; 4],
 }
 
+/// One poll's capture evidence. Hashes are valid only on successful delivery.
+#[derive(Debug, Default)]
+pub struct FrameReport {
+    /// CH2 state before any re-arm.
+    pub transfer: CaptureTransfer,
+    /// Zero for A and one for B.
+    pub slot: usize,
+    /// Number of incomplete transfers discarded during this session.
+    pub dropped: u32,
+    /// Completion flags observed while CH2 was still enabled.
+    pub early: u32,
+    /// Milliseconds from the previous delivery to this poll.
+    pub elapsed_ms: u32,
+    /// Top, middle and bottom samples from the completed capture.
+    pub input: [u32; 3],
+    /// LCD surface samples after conversion but before writeback.
+    pub rendered: [u32; 3],
+    /// Same LCD samples after writeback and invalidation.
+    pub output: [u32; 3],
+    /// CPU processing time including cache maintenance.
+    pub process_ms: u32,
+}
+
 /// Exclusive preview session. Dropping it also unwinds partial startup.
 pub struct Preview {
     panel: bool,
@@ -212,6 +237,7 @@ pub struct Preview {
     active: usize,
     mode: CaptureMode,
     last_frame: u64,
+    report: FrameReport,
     probe: PanelProbe,
 }
 
@@ -313,16 +339,16 @@ impl Preview {
             active: 0,
             mode: CaptureMode::Full,
             last_frame: 0,
+            report: FrameReport::default(),
             probe: PanelProbe::default(),
         };
         let fb = base + FRAME * 2;
         crate::uart::boot_trace(b"DSI: init\r\n");
         // SAFETY: The aligned RGB565 surface is contiguous and reserved for
         // scanout for the bank's lifetime, including shutdown and error paths.
-        session.probe = unsafe {
-            HW.init_mipi_dsi_panel(&PANEL, fb as u32, &|ms| HW.systimer_delay_ms(ms))
-        }
-        .map_err(Error::Panel)?;
+        session.probe =
+            unsafe { HW.init_mipi_dsi_panel(&PANEL, fb as u32, &|ms| HW.systimer_delay_ms(ms)) }
+                .map_err(Error::Panel)?;
         crate::uart::boot_trace(b"DSI: ready\r\n");
         session.panel = true;
         Ok(session)
@@ -426,39 +452,96 @@ impl Preview {
         Ok(unsafe { core::ptr::with_exposed_provenance::<[u8; 64]>(dst).read_volatile() })
     }
 
-    /// Publish one completed frame, or return false while DMA is running.
-    pub fn poll(&mut self) -> Result<bool, Error> {        let csi = self.capture.as_ref().expect("capture initialized by start");
-        if !csi.poll_frame_ready().map_err(Error::Capture)? {
-            let elapsed = clic::counter().wrapping_sub(self.last_frame) & ((1u64 << 52) - 1);
-            if elapsed >= 3 * 16_000_000 {
+    /// Returns the snapshot saved before the last poll could change CH2.
+    pub fn frame_report(&self) -> &FrameReport {
+        &self.report
+    }
+
+    /// Read and acknowledge the observed DSI events for an interval report.
+    pub fn take_scanout_status(&self) -> PanelStatus {
+        let status = self.panel_status();
+        let bridge = HW.window(regs::DSI_BRG_BASE, regs::DSI_BRG_SIZE);
+        bridge.write::<u32>(regs::DSI_BRG_INT_CLR_OFFSET, status.bridge & 3);
+        status
+    }
+
+    /// Publish a full capture only after CH2 releases its destination.
+    pub fn poll(&mut self) -> Result<bool, Error> {
+        let csi = self.capture.as_ref().expect("capture initialized by start");
+        let now = clic::counter();
+        let elapsed_ms =
+            |then, end: u64| ((end.wrapping_sub(then) & ((1u64 << 52) - 1)) / 16_000) as u32;
+        let transfer = csi.transfer();
+        let report = &mut self.report;
+        if report.transfer.start != transfer.start || report.transfer.complete() == Ok(true) {
+            report.early = 0;
+        }
+        report.transfer = transfer;
+        report.slot = self.active;
+        report.elapsed_ms = elapsed_ms(self.last_frame, now);
+        if transfer.enabled {
+            report.early |= transfer.irq & 3;
+        }
+        let retired = transfer.complete().map_err(Error::Capture)?;
+        if !retired || !transfer.full_length() {
+            if report.elapsed_ms >= 3000 {
                 return Err(csi.timeout());
+            }
+            if retired {
+                // Preserve the other slot and the last good display surface.
+                report.dropped = report.dropped.saturating_add(1);
+                csi.arm_buffer(transfer.start as usize)
+                    .map_err(Error::Capture)?;
             }
             return Ok(false);
         }
 
-        let completed = self.base + self.active * FRAME;
-        self.active ^= 1;
-        csi.arm_buffer(self.base + self.active * FRAME)
+        let completed = transfer.start as usize;
+        let next = self.active ^ 1;
+        csi.arm_buffer(self.base + next * FRAME)
             .map_err(Error::Capture)?;
+        self.active = next;
         sync(completed, self.mode.frame_bytes(), false)?;
-        let display = self.base + 2 * FRAME;
-        // SAFETY: CH2 has completed this buffer and now owns only the other
-        // one. The separate display buffer has one CPU writer and CH1 reads it.
-        unsafe {
-            scale::draw(
-                self.mode,
-                core::ptr::with_exposed_provenance(completed),
-                core::ptr::with_exposed_provenance_mut(display),
+        // SAFETY: CH2 is writing only the other reserved slot. This view
+        // ends before a future poll can give this slot back to the DMA.
+        let input = unsafe {
+            core::slice::from_raw_parts(
+                core::ptr::with_exposed_provenance::<u8>(completed),
+                self.mode.frame_bytes(),
             )
         };
-        sync(display, DISPLAY, true)?;
-        if !self.scanout {
-            // First test capture alone. Begin competing PSRAM reads only
-            // after CH2 has delivered a frame and the CPU has rendered it.
-            HW.start_dsi_scanout(&PANEL);
-            self.scanout = true;
+        report.input = scale::band_hashes(input, self.mode.dimensions().1 as usize);
+        if self.mode != CaptureMode::Raw {
+            let display = self.base + 2 * FRAME;
+            let display_hash = || {
+                // SAFETY: The LCD DMA only reads. No reference spans draw().
+                let surface = unsafe {
+                    core::slice::from_raw_parts(
+                        core::ptr::with_exposed_provenance::<u8>(display),
+                        DISPLAY,
+                    )
+                };
+                scale::band_hashes(surface, PANEL.height as usize)
+            };
+            // SAFETY: The entire completed input is valid and aligned.
+            // Only this CPU writes the separate reserved display surface.
+            unsafe {
+                scale::draw(
+                    self.mode,
+                    input.as_ptr().cast(),
+                    core::ptr::with_exposed_provenance_mut(display),
+                )
+            };
+            report.rendered = display_hash();
+            sync(display, DISPLAY, true)?;
+            report.output = display_hash();
+            if !self.scanout {
+                HW.start_dsi_scanout(&PANEL);
+                self.scanout = true;
+            }
         }
         self.last_frame = clic::counter();
+        report.process_ms = elapsed_ms(now, self.last_frame);
         Ok(true)
     }
 }
@@ -572,7 +655,6 @@ impl core::fmt::Write for DmaLog {
 }
 
 fn dlog(args: core::fmt::Arguments) {
-    use core::fmt::Write;
     let _ = core::fmt::write(&mut DmaLog, args);
     crate::write_bytes(b"\r\n");
 }
@@ -666,12 +748,7 @@ fn dmatest_inner() -> Result<[DmaTestReport; 4], Error> {
     // (bytes, msize field, arlen items): 64 B control burst, 4 KiB with
     // 8-item (64 B) bursts, 4 KiB with 128-item bursts, and the CSI channel's
     // 512-item / 16-burst settings. Stop before any PSRAM read on a stall.
-    let cases: [(usize, u32, u32); 4] = [
-        (64, 2, 0),
-        (BYTES, 2, 0),
-        (BYTES, 6, 0),
-        (BYTES, 8, 16),
-    ];
+    let cases: [(usize, u32, u32); 4] = [(64, 2, 0), (BYTES, 2, 0), (BYTES, 6, 0), (BYTES, 8, 16)];
     let mut reports = [
         DmaTestReport::default(),
         DmaTestReport::default(),
@@ -740,7 +817,8 @@ fn dmatest_inner() -> Result<[DmaTestReport; 4], Error> {
             .read::<u32>(regs::DW_GDMA_CH2_DAR0_OFFSET)
             .wrapping_sub(dst as u32);
         dlog(format_args!(
-            "case {index} wait done polls={polls} int={intstatus:#x} chen={chen0:#x} Dar_delta={dar_delta:#x} s0={status0:#x} s1={status1:#x}"
+            "case {index} wait done polls={polls} int={intstatus:#x} chen={chen0:#x} \
+             Dar_delta={dar_delta:#x} s0={status0:#x} s1={status1:#x}"
         ));
         if chen0 & regs::DW_GDMA_CHEN0_CH2_EN != 0 {
             dlog(format_args!("case {index} abort"));
@@ -749,7 +827,8 @@ fn dmatest_inner() -> Result<[DmaTestReport; 4], Error> {
                 regs::DW_GDMA_CHEN1_CH2_ABORT | regs::DW_GDMA_CHEN1_CH2_ABORT_WE,
             );
             for _ in 0..50_000 {
-                if dma.read::<u32>(regs::DW_GDMA_CHEN1_OFFSET) & regs::DW_GDMA_CHEN1_CH2_ABORT == 0 {
+                if dma.read::<u32>(regs::DW_GDMA_CHEN1_OFFSET) & regs::DW_GDMA_CHEN1_CH2_ABORT == 0
+                {
                     break;
                 }
                 core::hint::spin_loop();
