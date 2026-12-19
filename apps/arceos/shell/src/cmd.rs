@@ -319,6 +319,8 @@ pub(super) fn do_help(_args: &str) {
     println!("Available commands:");
     #[cfg(target_arch = "riscv32")]
     println!("  camera [full|diag|full diag|probe|panel|vpg|raw|trace|sweep|dmatest|boost]");
+    #[cfg(target_arch = "riscv32")]
+    println!("  lcd [reset]");
     for (name, _) in CMD_TABLE {
         println!("  {name}");
     }
@@ -340,6 +342,29 @@ pub fn run_cmd(
         return;
     };
     let (cmd, args) = split_whitespace(line_str);
+    #[cfg(target_arch = "riscv32")]
+    if cmd == "lcd" {
+        if args == "reset" {
+            crate::Terminal::suspend(terminal, true);
+            *terminal = crate::attach_terminal();
+        } else if !args.is_empty() {
+            println!("usage: lcd [reset]");
+        } else if let Some(screen) = terminal.as_ref() {
+            let p = screen.status();
+            let (cpu, root, mem, ..) =
+                std::os::arceos::modules::ax_hal::platform::camera_clock_info();
+            let underruns = crate::LCD_UNDERRUNS.load(core::sync::atomic::Ordering::Relaxed);
+            println!("LCD: CPU ~{cpu} MHz root={root} MEM /{mem}");
+            println!("CH1 en={} src={:#x} irq={:#x}", p.enabled, p.source, p.dma);
+            println!(
+                "DSI raw={:#x} fifo={} underruns={underruns}",
+                p.bridge, p.depth
+            );
+        } else {
+            println!("LCD offline, try lcd reset");
+        }
+        return;
+    }
     #[cfg(target_arch = "riscv32")]
     if cmd == "camera" {
         // All camera tools share BUSY or reset GDMA. Only live modes

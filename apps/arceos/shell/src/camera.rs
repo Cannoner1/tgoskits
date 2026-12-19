@@ -59,16 +59,22 @@ pub fn run(input: &TaskConsoleInput) {
     run_preview(input, false, false);
 }
 
-pub fn run_preview(input: &TaskConsoleInput, full: bool, diagnostics: bool) {
-    println!("camera: GC4023 -> ST7102 (v19), press q to stop");
+pub(super) fn prepare_display_clock() -> bool {
     // The clock handoff masks local interrupts only. Never start it while
     // another core may be executing from flash. No DMA self-test is needed.
     if camera_clock_info().1 == 0 && cpu_num() == 1 {
-        println!("camera: switching XTAL to CPLL");
-        if !boost_cpu_clock() {
-            println!("camera: CPLL setup failed, check clock trace");
-            return;
+        if !boost_cpu_clock() || camera_clock_info().1 != 1 {
+            println!("LCD: CPLL setup failed, check clock trace");
+            return false;
         }
+    }
+    true
+}
+
+pub fn run_preview(input: &TaskConsoleInput, full: bool, diagnostics: bool) {
+    println!("camera: GC4023 -> ST7102 (v21), press q to stop");
+    if !prepare_display_clock() {
+        return;
     }
     let (cpu, source, mem, sys, apb) = camera_clock_info();
     println!(

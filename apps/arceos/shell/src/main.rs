@@ -34,7 +34,14 @@ fn path_to_str(path: &str) -> &str {
 }
 
 #[cfg(target_arch = "riscv32")]
+static LCD_UNDERRUNS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_arch = "riscv32")]
 fn attach_terminal() -> Option<Terminal> {
+    if !camera::prepare_display_clock() {
+        println!("LCD unavailable, continuing on UART0");
+        return None;
+    }
     match Terminal::attach() {
         Ok(terminal) => Some(terminal),
         Err(error) => {
@@ -110,11 +117,26 @@ fn run_shell(
     let mut terminal = attach_terminal();
     #[cfg(target_arch = "riscv32")]
     if terminal.is_some() {
-        println!("ST7102 terminal v20 | Ctrl-P/N scroll | Ctrl-L live");
+        let (cpu, root, mem, ..) = std::os::arceos::modules::ax_hal::platform::camera_clock_info();
+        println!("ST7102 terminal v21 | 42x36 | 10x20");
+        println!("LCD: CPU ~{cpu} MHz root={root} MEM /{mem}");
     }
     cmd::do_help("");
     print_prompt();
+    #[cfg(target_arch = "riscv32")]
+    let mut recovered = false;
     loop {
+        #[cfg(target_arch = "riscv32")]
+        if terminal.as_ref().is_some_and(Terminal::take_underrun) {
+            LCD_UNDERRUNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            // A lost pixel stream can leave the panel out of phase. Retry
+            // only once automatically, never reset the display on every key.
+            if !recovered {
+                recovered = true;
+                Terminal::suspend(&mut terminal, true);
+                terminal = attach_terminal();
+            }
+        }
         #[cfg(target_arch = "riscv32")]
         if let Some(screen) = terminal.as_mut()
             && let Err(error) = screen.flush()
